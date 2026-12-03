@@ -1,14 +1,16 @@
 file(GLOB CORE_SRCS "src/*.cpp" "src/*.c")
 
-# The host target has no power manager, no SPI bus, no USB device and no IDF
-# heap-tracking to wrap. Each of those files is chip code end to end, and each
-# has a host counterpart under src/host/ instead.
+# The host target has no power manager, no SPI bus, no USB device, no IDF
+# heap-tracking and no IDF panic handler to wrap. Each of those files is chip
+# code end to end; the ones the rest of the code calls have a host counterpart
+# under src/host/ instead.
 if(IDF_TARGET STREQUAL "linux")
     list(REMOVE_ITEM CORE_SRCS
         "${CMAKE_CURRENT_LIST_DIR}/src/pm.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/spi_helper.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/src/usb_ports.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/src/heap_track_stub.c")
+        "${CMAKE_CURRENT_LIST_DIR}/src/heap_track_stub.c"
+        "${CMAKE_CURRENT_LIST_DIR}/src/panic_record.c")
     file(GLOB HOST_SRCS "src/host/*.cpp" "src/host/*.c")
     list(APPEND CORE_SRCS ${HOST_SRCS})
 endif()
@@ -231,6 +233,10 @@ target_link_options(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=heap_caps_update_per_task_info_alloc"
     "-Wl,--wrap=heap_caps_update_per_task_info_free"
     "-Wl,--wrap=heap_caps_update_per_task_info_realloc")
+# src/panic_record.c keeps the panic report in RTC memory for the next boot.
+# The call into esp_panic_handler comes from esp_system's port/panic_handler.c,
+# a different object from its definition, so --wrap reaches it.
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 endif()
 
 # hosted.cpp holds nothing but a constructor, which nothing references, so the
@@ -242,7 +248,7 @@ endif()
 
 # Keep the board straddle's detect_hw() on the link line.
 #
-# spangapInit() calls it through a WEAK declaration, so a build with no board
+# spangapConfirmBoard() calls it through a WEAK declaration, so a build with no board
 # straddle links a null and skips the check. But a weak UNDEFINED reference does
 # not extract an archive member: the board's detect.cpp compiles into
 # libhw-<board>.a, nothing else in the image references it, and the linker

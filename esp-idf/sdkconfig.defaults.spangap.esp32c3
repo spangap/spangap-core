@@ -1,0 +1,56 @@
+# spangap-mandated sdkconfig defaults for the ESP32-C3 — layered by IDF
+# directly after sdkconfig.defaults.spangap, on this target only (IDF reads
+# `<defaults>.<target>` beside every defaults file it is given). The C3 is a
+# single-core RISC-V chip with no PSRAM and no USB On-The-Go: every byte below
+# comes out of the ~320 KB of internal SRAM that also holds IRAM, so what is
+# here trades throughput and diagnostics for heap.
+
+# mbedTLS — outgoing records capped at 2 KB (the largest handshake message the
+# device sends, its certificate, is well under that). Incoming stays at 16 KB:
+# browsers do not negotiate smaller records. MBEDTLS_DYNAMIC_BUFFER would free
+# these between records, but it depends on !MBEDTLS_SSL_PROTO_DTLS and WebRTC
+# needs DTLS, so every TLS and DTLS session holds its buffers for its lifetime.
+CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
+
+# IRAM is carved out of the same SRAM as the heap, so every byte of code kept
+# in IRAM is a byte of heap lost. Keep lwIP, the sleep paths, the Wi-Fi fast
+# paths, ring buffers and the heap allocator in flash. None of these is called
+# from an IRAM interrupt on this chip; the SPI master ISR, which allocates,
+# leaves IRAM with the heap allocator.
+CONFIG_LWIP_IRAM_OPTIMIZATION=n
+CONFIG_PM_SLP_IRAM_OPT=n
+CONFIG_PM_RTOS_IDLE_OPT=n
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+
+# Optimise for size: what stays in IRAM shrinks with everything else.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Per-task heap ownership tracking costs a header on every allocation.
+CONFIG_HEAP_TASK_TRACKING=n
+
+# PPP exists for WireGuard's netif, which no build for this chip carries.
+CONFIG_LWIP_PPP_SUPPORT=n
+
+# lwIP — fewer sockets, and TCP windows of four 1436-byte segments.
+CONFIG_LWIP_MAX_SOCKETS=12
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5744
+CONFIG_LWIP_TCP_WND_DEFAULT=5744
+
+# Wi-Fi buffers. Static RX buffers (1.6 KB each) are internal DMA memory held
+# for the life of the driver; dynamic RX and TX buffers are allocated per frame,
+# so their counts bound the peak under load. IDF requires the RX block-ack
+# window (6 without PSRAM) to be no larger than the dynamic RX count nor twice
+# the static count. The TX block-ack window goes back to IDF's default.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_TX_BA_WIN=6
+
+# System task stacks, from their measured high-water marks plus about 1.5 KB.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=2560
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=1536
+CONFIG_MDNS_TASK_STACK_SIZE=3072

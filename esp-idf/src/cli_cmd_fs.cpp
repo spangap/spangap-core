@@ -37,14 +37,14 @@ static void cmdLs(const char* a) {
   } else {
     cliGetCwd(path, sizeof(path));
   }
-  constexpr int LS_MAX = 1024;
+  constexpr int LS_MAX = CONFIG_SPANGAP_FS_LIST_MAX;
   struct ls_entry {
     char name[80];
     time_t mtime;
     uint32_t size;
     bool isDir;
   };
-  auto* entries = (ls_entry*)heap_caps_malloc(LS_MAX * sizeof(ls_entry), MALLOC_CAP_SPIRAM);
+  auto* entries = (ls_entry*)gp_alloc(LS_MAX * sizeof(ls_entry));
   if (!entries) { cliPrintf("ls: out of memory\n"); return; }
   int count = 0;
   /* A plain file argument: stat it and emit the single entry, so
@@ -58,7 +58,7 @@ static void cmdLs(const char* a) {
     entries[0].isDir = false;
     count = 1;
   } else {
-    auto* listing = (fs_listing_t*)heap_caps_malloc(LS_MAX * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+    auto* listing = (fs_listing_t*)gp_alloc(LS_MAX * sizeof(fs_listing_t));
     if (!listing) { heap_caps_free(entries); cliPrintf("ls: out of memory\n"); return; }
     int n = fs_listdir(path, listing, LS_MAX);
     if (n < 0) { heap_caps_free(listing); heap_caps_free(entries); cliPrintf("ls: cannot open %s\n", path); return; }
@@ -439,7 +439,7 @@ static int copyFile(const char* src, const char* dst) {
   int out = fs_open(dst, "wb");
   if (out < 0) { fs_close(in); return -1; }
   constexpr size_t BUFSZ = 8192;
-  char* buf = (char*)heap_caps_malloc(BUFSZ, MALLOC_CAP_SPIRAM);
+  char* buf = (char*)gp_alloc(BUFSZ);
   if (!buf) { fs_close(in); fs_close(out); return -1; }
   int rc = 0;
   size_t n;
@@ -469,7 +469,7 @@ static int copyTree(const char* src, const char* dst) {
     char s[PATHSZ];
     char d[PATHSZ];
   };
-  auto* stack = (frame*)heap_caps_malloc(MAX_DEPTH * sizeof(frame), MALLOC_CAP_SPIRAM);
+  auto* stack = (frame*)gp_alloc(MAX_DEPTH * sizeof(frame));
   if (!stack) return -1;
 
   if (fs_mkdir(dst) != 0 && errno != EEXIST) { heap_caps_free(stack); return -1; }

@@ -11,7 +11,8 @@
  * Everything here is a bus READ or a scratch write the real firmware overwrites
  * at init. Nothing writes flash. Every helper leaves the bus it opened closed
  * and every pin it drove back at its reset default, because the caller may well
- * be a different board's probe running next.
+ * be a different board's probe running next — except detect_pin_hold(), whose
+ * whole point is a pin that must not go back.
  *
  * TWO COPIES, KEPT IDENTICAL BY HAND. This file and each board's detect_hw()
  * are copied verbatim into flashmon's standalone detector
@@ -698,6 +699,61 @@ static inline bool detect_gps(int rx, char* model)
     }
     detect_dbg("uart(rx%d): no GPS streaming", rx);
     return false;
+}
+
+/* ── bare pin level ──────────────────────────────────────────────────────────
+ * Some parts say nothing over a bus and are known only by what they do to a
+ * pin: an output with its own pull-up holds its line at an idle level. Read the
+ * line against the OPPOSITE internal pull, so an absent part reads the pull's
+ * level and a floating pad cannot pass for a part.
+ *
+ * `samples` reads, `gap_us` apart, busy-waited: a one-shot probe that runs
+ * before any task that could want the CPU exists. A busy part pulls its line
+ * away from idle in bursts, so the answer is how many samples saw the idle
+ * level, and the caller decides how many it needs. The internal pull is weak
+ * and forms a divider with the part's own pull-up, so the reading also depends
+ * on the part's supply. The pin goes back to its reset default afterwards. */
+static inline int detect_pin_idle(int pin, int idle_level, int samples, uint32_t gap_us)
+{
+    gpio_config_t c;
+    memset(&c, 0, sizeof c);
+    c.pin_bit_mask = 1ULL << pin;
+    c.mode = GPIO_MODE_INPUT;
+    c.pull_up_en = idle_level ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE;
+    c.pull_down_en = idle_level ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
+    c.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&c);
+    int at_idle = 0;
+    for (int i = 0; i < samples; i++) {
+        esp_rom_delay_us(gap_us);
+        if (gpio_get_level((gpio_num_t)pin) == idle_level) at_idle++;
+    }
+    gpio_reset_pin((gpio_num_t)pin);
+    detect_dbg("pin %d: %d of %d samples at idle level %d", pin, at_idle, samples, idle_level);
+    return at_idle;
+}
+
+/* ── pin hold ────────────────────────────────────────────────────────────────
+ * A pin whose level is a matter of safety rather than identity — the gate of a
+ * power switch that must not conduct while the chip boots — is driven to that
+ * level and LEFT there. It is not handed back: reset is the state it is being
+ * taken out of (gpio_reset_pin() turns the pad's pull-up on). The level is
+ * latched before the output driver is enabled, so the pad goes straight from
+ * input to that level. Only for a pin the caller knows is harmless to drive on
+ * every board its probe can run on. */
+static inline void detect_pin_hold(int pin, int level)
+{
+    gpio_set_level((gpio_num_t)pin, level);
+    gpio_config_t c;
+    memset(&c, 0, sizeof c);
+    c.pin_bit_mask = 1ULL << pin;
+    c.mode = GPIO_MODE_OUTPUT;
+    c.pull_up_en = GPIO_PULLUP_DISABLE;
+    c.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    c.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&c);
+    gpio_set_level((gpio_num_t)pin, level);
+    detect_dbg("pin %d: held at %d", pin, level);
 }
 
 /* ── power rails ─────────────────────────────────────────────────────────────

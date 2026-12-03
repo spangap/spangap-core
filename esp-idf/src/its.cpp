@@ -41,7 +41,7 @@ static inline uint32_t millis() { return (uint32_t)(esp_timer_get_time() / 1000)
 
 /* ---- Stream buffer pool ---- */
 
-#define ITS_MAX_POOL 128
+#define ITS_MAX_POOL CONFIG_SPANGAP_ITS_MAX_POOL
 
 struct its_pool_entry_t {
     StreamBufferHandle_t handle;
@@ -74,8 +74,9 @@ struct its_pool_entry_t {
 
 /* UNDER TEST — see plans/its-tables-psram.md. PSRAM costs nothing but a cached
  * read here (task-context data, guarded by a lock that stays internal) and
- * reclaims 10 kB of internal DRAM, but the last attempt booted into a
- * LoadProhibited in the fs worker. Reverted if this run reproduces it. */
+ * reclaims 10 kB of internal DRAM; one boot with these in PSRAM panicked
+ * (LoadProhibited in the fs worker) and it has not reproduced since. Without
+ * PSRAM, PSRAM_BSS is empty and the tables are internal .bss. */
 PSRAM_BSS static its_pool_entry_t itsPool[ITS_MAX_POOL];
 static int              itsPoolCount = 0;
 static portMUX_TYPE     itsPoolMux = portMUX_INITIALIZER_UNLOCKED;   /* internal: S32C1I */
@@ -117,7 +118,7 @@ static int poolGet(size_t size, bool noPool = false) {
         if (itsPoolCount >= ITS_MAX_POOL) {
             portEXIT_CRITICAL(&itsPoolMux);
             ITS_LOGE("pool table full (%d entries), cannot add %u-byte stream "
-                     "(raise ITS_MAX_POOL)", ITS_MAX_POOL, (unsigned)size);
+                     "(raise CONFIG_SPANGAP_ITS_MAX_POOL)", ITS_MAX_POOL, (unsigned)size);
             return -1;
         }
         idx = itsPoolCount++;
@@ -139,7 +140,7 @@ static int poolGet(size_t size, bool noPool = false) {
     StaticStreamBuffer_t* ctrl  = (StaticStreamBuffer_t*)heap_caps_malloc(
                                       sizeof(StaticStreamBuffer_t),
                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    uint8_t*              store = (uint8_t*)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM);
+    uint8_t*              store = (uint8_t*)gp_alloc(size + 1);
     if (ctrl && store) {
         e.sbCtrl  = ctrl;
         e.sbStore = store;
@@ -248,7 +249,7 @@ static inline void ctrSub(its_ctr_t& c, size_t bytes) {
  * uncounts WITHOUT freeing (itsRecvRef — the app now owns the block). */
 static void* payAlloc(size_t len) {
     if (len == 0) return nullptr;
-    void* p = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+    void* p = gp_alloc(len);
     if (p) ctrAdd(payCtr, len);
     return p;
 }
@@ -287,14 +288,13 @@ struct its_link_t {
     volatile bool        inUse;
 };
 
-/* Two directions per packet connection, so size for every conn (ITS_MAX_CONNS
- * = 128) being a packet link — a link is then always available whenever a conn
- * slot is, matching the old per-conn stream-buffer pool's effective capacity.
- * itsLinks lives in PSRAM (below), so this costs PSRAM (abundant), not the
- * scarce internal DRAM. */
-#define ITS_MAX_LINKS 256
-/* PSRAM (task-context-only, like s_tasks): allocated lazily on the first
- * packet-link connection so it costs nothing until a packet port is used. */
+/* Two directions per packet connection, so size for every conn being a packet
+ * link — a link is then always available whenever a conn slot is. itsLinks is
+ * gp_alloc'd (below), so on a PSRAM chip this costs PSRAM, not the scarce
+ * internal DRAM. */
+#define ITS_MAX_LINKS (2 * CONFIG_SPANGAP_ITS_MAX_CONNS)
+/* PSRAM where there is PSRAM (task-context-only, like s_tasks): allocated with
+ * s_tasks at the first task registration, before any connection can exist. */
 static its_link_t*  itsLinks = nullptr;
 static int          itsLinkCount = 0;
 static portMUX_TYPE itsLinkMux = portMUX_INITIALIZER_UNLOCKED;
@@ -323,7 +323,7 @@ static int linkAcquire(size_t depth, size_t byteCap, size_t maxMsg) {
     if (idx < 0) {
         if (itsLinkCount >= ITS_MAX_LINKS) {
             portEXIT_CRITICAL(&itsLinkMux);
-            ITS_LOGE("link table full (%d), cannot add depth-%u ring (raise ITS_MAX_LINKS)",
+            ITS_LOGE("link table full (%d), cannot add depth-%u ring (raise CONFIG_SPANGAP_ITS_MAX_CONNS)",
                      ITS_MAX_LINKS, (unsigned)depth);
             return -1;
         }
@@ -355,7 +355,7 @@ static int linkAcquire(size_t depth, size_t byteCap, size_t maxMsg) {
     const size_t ringBytes = (depth + 1) * sizeof(its_desc);
     auto* ringCtrl  = (StaticStreamBuffer_t*)heap_caps_malloc(
                           sizeof(StaticStreamBuffer_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    auto* ringStore = (uint8_t*)heap_caps_malloc(ringBytes + 1, MALLOC_CAP_SPIRAM);
+    auto* ringStore = (uint8_t*)gp_alloc(ringBytes + 1);
     L.ring = (ringCtrl && ringStore)
              ? xStreamBufferCreateStatic(ringBytes, sizeof(its_desc), ringStore, ringCtrl)
              : nullptr;
@@ -423,7 +423,7 @@ static void linkPurge(int idx) {
 
 /* ---- Global connection table ---- */
 
-#define ITS_MAX_CONNS 128
+#define ITS_MAX_CONNS CONFIG_SPANGAP_ITS_MAX_CONNS
 
 struct its_conn_t {
     volatile bool       active;
@@ -566,7 +566,7 @@ struct its_msg {              /* one heap allocation; the mailbox slot points at
  * header — the blind teardown drain relies on this freeing ANY message from
  * the header alone. */
 static its_msg* msgAlloc() {
-    its_msg* m = (its_msg*)heap_caps_malloc(sizeof(its_msg), MALLOC_CAP_SPIRAM);
+    its_msg* m = (its_msg*)gp_alloc(sizeof(its_msg));
     if (!m) return nullptr;
     *m = {};
     m->handle = -1;
@@ -583,7 +583,7 @@ static void msgFree(its_msg* m) {
 
 /* ---- Per-task registry ---- */
 
-#define ITS_MAX_TASKS  48
+#define ITS_MAX_TASKS  CONFIG_SPANGAP_ITS_MAX_TASKS
 
 struct its_aux_entry_t {
     bool         active;
@@ -713,14 +713,12 @@ static its_task_t* taskCreateLocked(TaskHandle_t task, size_t inboxMaxMsgLen, si
         /* First registration: allocate the big task-context tables in PSRAM
          * (zeroed). Done here — before any connection can exist — so packet
          * connects find itsLinks ready. */
-        s_tasks = (its_task_t*)heap_caps_calloc(ITS_MAX_TASKS, sizeof(its_task_t),
-                                                MALLOC_CAP_SPIRAM);
-        itsLinks = (its_link_t*)heap_caps_calloc(ITS_MAX_LINKS, sizeof(its_link_t),
-                                                 MALLOC_CAP_SPIRAM);
+        s_tasks = (its_task_t*)gp_calloc(ITS_MAX_TASKS, sizeof(its_task_t));
+        itsLinks = (its_link_t*)gp_calloc(ITS_MAX_LINKS, sizeof(its_link_t));
         if (!s_tasks || !itsLinks) { ITS_LOGE("ITS table alloc failed"); return nullptr; }
     }
     if (s_taskCount >= ITS_MAX_TASKS) {
-        ITS_LOGE("task table full (max %d)", ITS_MAX_TASKS);
+        ITS_LOGE("task table full (max %d, CONFIG_SPANGAP_ITS_MAX_TASKS)", ITS_MAX_TASKS);
         return nullptr;
     }
 
@@ -750,8 +748,7 @@ static its_task_t* taskCreateLocked(TaskHandle_t task, size_t inboxMaxMsgLen, si
      * task, and a full image registers twenty-odd. */
     auto* qCtrl  = (StaticQueue_t*)heap_caps_malloc(sizeof(StaticQueue_t),
                                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    auto* qStore = (uint8_t*)heap_caps_malloc((size_t)depth * sizeof(its_msg*),
-                                              MALLOC_CAP_SPIRAM);
+    auto* qStore = (uint8_t*)gp_alloc((size_t)depth * sizeof(its_msg*));
     QueueHandle_t inbox = (qCtrl && qStore)
                           ? xQueueCreateStatic(depth, sizeof(its_msg*), qStore, qCtrl)
                           : nullptr;

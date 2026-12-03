@@ -8,7 +8,7 @@ macros, levels, and CLI; this document is for changing the implementation. Sourc
 
 - An ESP-IDF `vprintf` hook (`logVprintf`, installed with `esp_log_set_vprintf`)
   that captures everything the `ESP_LOGx` macros emit.
-- A static DRAM ring buffer (`logRing`, `LOG_RING_SIZE = 8192`) holding captured
+- A static DRAM ring buffer (`logRing`, `CONFIG_SPANGAP_LOG_RING`: 8192, 4096 without PSRAM) holding captured
   bytes until the log task drains and fans them out.
 - A **log task**: an ITS server on `LOG_PORT_TCP` (8080, stream) and `LOG_PORT_DC`
   (1, packet), both bidirectional, each port `toSize = fromSize = 2048`. Inbox

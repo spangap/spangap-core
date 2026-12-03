@@ -109,6 +109,11 @@ static inline TaskHandle_t spawnTask(TaskFunction_t fn, const char* name,
     /* One core, and asking for the second one is an assertion failure rather
      * than a placement hint. */
     core = tskNO_AFFINITY;
+#else
+    /* A core the chip does not have is an assertion failure in the pinned
+     * create, not a hint; on one core every task simply floats. */
+    if (core != tskNO_AFFINITY && (core < 0 || core >= portNUM_PROCESSORS))
+        core = tskNO_AFFINITY;
 #endif
     BaseType_t r = xTaskCreatePinnedToCoreWithCaps(fn, name, stackBytes, arg,
                                                    prio, &h, core, caps);

@@ -14,9 +14,10 @@
  * policy without per-site changes. C code that wants the policy calls gp_alloc
  * directly. free()/heap_caps_free() handle any of these, so gp_free is universal.
  *
- * CONFIG_SPIRAM is the single switch: PSRAM boards set it (in their straddle),
- * no-PSRAM boards leave it off ("0 MB"). It is also what registers the PSRAM
- * heap, so the SPIRAM branch only compiles where it can succeed. */
+ * CONFIG_SPIRAM is the single switch: the platform sets it per target
+ * (sdkconfig.defaults.spangap.<target>) on chips that carry PSRAM, and a board
+ * without it turns it off. It is also what registers the PSRAM heap, so the
+ * SPIRAM branch only compiles where it can succeed. */
 #include <stddef.h>
 #include "sdkconfig.h"
 #include "esp_heap_caps.h"
@@ -29,7 +30,7 @@
  * equivalent of the "could be PSRAM" intent. Same constraint as gp_alloc's
  * opposite (dram_alloc): NEVER use on data touched from an ISR, under a
  * spinlock, or during a flash cache-disable window — that must stay internal.
- * Requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY (sdkconfig.defaults.spangap);
+ * Requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY (sdkconfig.defaults.spangap.<target>);
  * degrades to internal .bss when PSRAM (or that option) is absent. */
 #if CONFIG_SPIRAM && CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
 #define PSRAM_BSS EXT_RAM_BSS_ATTR
@@ -68,6 +69,11 @@ static inline void* gp_alloc_aligned(size_t align, size_t n) {
 #endif
 }
 
+/* Free TLS/DTLS input-record buffers in the boot-time pool
+ * (CONFIG_SPANGAP_TLS_BUF_POOL), or -1 when there is no pool and session
+ * buffers come from the heap. */
+int tlsBufPoolFree(void);
+
 /* Must be internal DRAM (control structures touched from ISR / critical section
  * / during a flash cache-disable window). Never PSRAM, on any target. */
 static inline void* dram_alloc(size_t n) {
@@ -79,8 +85,14 @@ static inline void* dma_alloc(size_t n) {
     return heap_caps_malloc(n, MALLOC_CAP_DMA);
 }
 
-/* Realloc that works across either heap (keeps the block where it is). */
+/* gp_alloc's realloc: prefer PSRAM (a block that has to move lands there),
+ * fall back to any heap. On failure the old block is untouched, as with
+ * realloc(). On a no-PSRAM target it is plain internal. */
 static inline void* gp_realloc(void* p, size_t n) {
+#if CONFIG_SPIRAM
+    void* q = heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM);
+    if (q || n == 0) return q;
+#endif
     return heap_caps_realloc(p, n, MALLOC_CAP_DEFAULT);
 }
 

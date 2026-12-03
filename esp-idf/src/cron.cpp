@@ -438,7 +438,7 @@ void cronInit() {
     cronMutex = xSemaphoreCreateMutex();
     pmLockCreate(PM_NO_DEEP_SLEEP, "cron", &cronDeepLock);
     pmLockAcquire(cronDeepLock);
-    spawnTask(cronTaskFn, "cron", 4096, nullptr, 1, 0);
+    spawnTask(cronTaskFn, "cron", CONFIG_SPANGAP_STACK_CRON, nullptr, 1, 0);
 }
 
 /* ---- CLI drain ---- */

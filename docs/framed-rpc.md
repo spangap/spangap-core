@@ -230,7 +230,7 @@ Session accounting had to be made, not found:
 - The serial task's `itsClientInit` cap is 3, and it is hard. All three can be
   live at once: a console CLI session, a handler session on port 1, and the RPC
   exec.
-- The `CLI_PORT_TCP` pool is 8 (with `CLI_MAX_CLIENTS` 10, 8 TCP + 2 DC), shared
+- The `CLI_PORT_TCP` pool is 8 (`CLI_MAX_CLIENTS` bounds all sessions together), shared
   with the console session and every ssh shell and exec, so a full house of ssh
   sessions cannot starve the RPC of a slot.
 

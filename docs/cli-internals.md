@@ -48,7 +48,8 @@ finishes so scripted one-liners don't race the format.
 
 ### Slots & ports
 
-- `CLI_MAX_CLIENTS = 10` PSRAM-resident `cli_slot_t`s, each holding its ITS
+- `CLI_MAX_CLIENTS` (`CONFIG_SPANGAP_CLI_MAX_CLIENTS`: 10, 3 without PSRAM)
+  PSRAM-resident `cli_slot_t`s, each holding its ITS
   handle, a `cli_edit` line-editor state, mode/color/usbSerial/noPrompt flags, a
   LINE-mode accumulation buffer, reported terminal `cols`/`rows`, a `cwd[256]`,
   and a `pendingClose` flag. The LINE-mode buffer holds a command of up to

@@ -40,7 +40,7 @@
  * runs 240 at the top and keeps 80 at the bottom, where its APB clock stays at
  * 80 MHz. The P4's CPU clock is a division of a 400 or 360 MHz PLL, depending on
  * the silicon revision, so its top is whatever IDF was configured to boot at
- * and its bottom is the crystal. */
+ * and its bottom is the crystal; the C3 likewise (160 MHz at most). */
 #if CONFIG_IDF_TARGET_ESP32S3
 #define PM_CPU_MAX_MHZ 240
 #define PM_CPU_MIN_MHZ 80
@@ -471,9 +471,10 @@ void pmPollUsb() {
       if (!lastRecoverMs || now - lastRecoverMs >= 60000) {
         /* Sustained loss. Force a clean re-enumeration: if a host is
          * actually attached (slow monitor respawn, or the controller
-         * wedged after a light-sleep nap), cliUsbUp() resets the
-         * peripheral + re-asserts the D+ pull-up so the host re-detects
-         * us. It also re-acquires the lock; give it ~3 s to come back.
+         * wedged after a light-sleep nap), cliUsbUp() drops the D+
+         * pull-up, then resets the peripheral and re-asserts it, so the
+         * host re-detects us. It also re-acquires the lock; give it ~3 s
+         * to come back.
          * Retried every 60 s, never just once: a wedge means the
          * controller can't see SOF *at all*, so if the single attempt
          * misses the host (or the host is plugged in only after we've
@@ -521,18 +522,18 @@ static void cliUsbDown() {
 #endif
 }
 
-static void cliUsbUp() {
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-  /* Acquire lock first to prevent light sleep during re-enumeration */
-  rtcUsbDisabled = false;
-  cliUsbSerialLinkDown = false;   /* console link is back; serial CLI sessions allowed again */
-  usbLockHold();
+/* Bring the USB-Serial-JTAG controller back to a working state on the pads. */
+static void usbSerialJtagRearm() {
   /* Reset the USB Serial JTAG peripheral — clears internal state machine
    * that may be confused after light sleep gated the USB clock. */
   int __DECLARE_RCC_ATOMIC_ENV __attribute__((unused));
   usb_serial_jtag_ll_reset_register();
-  /* Re-enable internal PHY + pads (reset clears these) */
+  /* Re-enable internal PHY + pads (reset clears these). The PHY is shared
+   * with the USB On-The-Go controller only where the chip has one. */
+#if SOC_USB_OTG_SUPPORTED
   usb_serial_jtag_ll_phy_enable_external(false);
+#endif
   usb_serial_jtag_ll_phy_enable_pad(true);
   usb_serial_jtag_ll_phy_disable_pull_override();
   /* The peripheral reset above cleared int_ena. The installed driver arms the
@@ -542,10 +543,44 @@ static void cliUsbUp() {
    * never reach the ring. TX self-heals because write_bytes() re-enables its
    * interrupt on every call, which is why output survives a reset but input doesn't. */
   usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+}
+
+/* The peripheral reset leaves the D+ pull-up on (its reset state), so a host
+ * that never saw it drop keeps addressing a device whose address the reset just
+ * cleared, and the console goes silent. `usb up` therefore always detaches
+ * first: pulls off now, the reset and re-attach USB_DETACH_MS later from a
+ * one-shot timer, so the host sees a disconnect and enumerates afresh. */
+static const uint32_t USB_DETACH_MS = 200;
+static esp_timer_handle_t usbReattachTimer = nullptr;
+
+static void usbReattachCb(void*) {
+  if (rtcUsbDisabled) return;   /* `usb down` came in during the detach window */
+  usbSerialJtagRearm();
   /* Mechanism trace only — the info-level "usb up" is emitted by pmPollUsb on
    * the rising edge when a host is actually seen, so the 60 s unplugged retry
    * doesn't spam the log. */
   dbg("usb up: re-enumerate\n");
+}
+#endif
+
+static void cliUsbUp() {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  /* Acquire lock first to prevent light sleep during re-enumeration */
+  rtcUsbDisabled = false;
+  cliUsbSerialLinkDown = false;   /* console link is back; serial CLI sessions allowed again */
+  usbLockHold();
+  if (!usbReattachTimer) {
+    esp_timer_create_args_t a = {};
+    a.callback = usbReattachCb;
+    a.name = "usb_up";
+    if (esp_timer_create(&a, &usbReattachTimer) != ESP_OK) usbReattachTimer = nullptr;
+  }
+  if (!usbReattachTimer) { usbSerialJtagRearm(); return; }
+  usb_serial_jtag_pull_override_vals_t vals = { .dp_pu = false, .dm_pu = false,
+                                                 .dp_pd = false, .dm_pd = false };
+  usb_serial_jtag_ll_phy_enable_pull_override(&vals);
+  esp_timer_stop(usbReattachTimer);   /* a repeat `usb up` restarts the window */
+  esp_timer_start_once(usbReattachTimer, USB_DETACH_MS * 1000);
 #else
   dbg("usb up: no-op on UART console\n");
 #endif
@@ -553,12 +588,16 @@ static void cliUsbUp() {
 
 /* Point the USB PHY back at the USB-Serial-JTAG controller and re-arm it. The
  * routing is lost whenever another controller (the OTG core, driven by
- * TinyUSB) claims the PHY, and the RX interrupt does not survive that — same
- * recovery the connection monitor uses, exposed for the console transport
- * switch in usb_ports.cpp. */
+ * TinyUSB) claims the PHY, and the RX interrupt does not survive that. Used by
+ * the console transport switch in usb_ports.cpp. */
 void pmUsbSerialJtagReattach(void) {
-  cliUsbUp();
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  /* The host already lost this controller when the other one took the PHY, so
+   * no forced detach is needed: re-arm in place. */
+  rtcUsbDisabled = false;
+  cliUsbSerialLinkDown = false;
+  usbLockHold();
+  usbSerialJtagRearm();
   /* Drop whatever queued while this controller was off the pads. Those bytes
    * predate the session about to resume on it, and delivering them would open
    * a CLI nobody asked for out of keystrokes nobody typed. */
@@ -629,7 +668,8 @@ static void pmPrintModeLines(int64_t mode[PM_MODE_COUNT], int64_t deepUs,
  * lifecycle note above) samples per-task CPU, per-core busy, and PM-mode
  * residency once a second, diffing against the previous second. It:
  *   - publishes the latest figures to the ephemeral sys.stats.* storage subtree
- *     (sys.stats.cpu_pct.0/.1, sys.stats.SLEEP/APB_MAX/CPU_MAX) plus a
+ *     (sys.stats.cpu_pct.0/.1 — .1 only on a chip with a second core —
+ *     sys.stats.SLEEP/APB_MAX/CPU_MAX) plus a
  *     sys.stats.ts unix-second heartbeat that stalls when sampling stops;
  *   - fills a ring of the last `s.sys.cpu_sample_buf` seconds (5 bytes/sample:
  *     core0, core1, SLEEP, APB_MAX, CPU_MAX — all integer percent; APB_MIN, the
@@ -658,6 +698,11 @@ void pmStatsAddSampler(void (*tick)(void), void (*onStart)(void), void (*onStop)
 
 #if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
 
+/* Per-core figures are kept for up to two cores (PmStatSample's core0/core1);
+   a single-core chip fills core 0 only. */
+#define PM_MAX_CORES 2
+static_assert(portNUM_PROCESSORS <= PM_MAX_CORES, "per-core stats hold two cores");
+
 /* Latest per-task CPU slice, refreshed each second. Heap/stack columns are not
    here — `top` joins those fresh at print time (they're point-in-time, not
    windowed). */
@@ -678,7 +723,7 @@ static SemaphoreHandle_t s_statsMux;
 static cpuSnap* s_snap;            /* latest per-task table (PSRAM) */
 static int      s_snapN;
 static uint32_t s_snapWindow;      /* run-time ticks spanned by the last window */
-static uint32_t s_snapIdle0, s_snapIdle1;  /* IDLE0/IDLE1 deltas → per-core busy */
+static uint32_t s_snapIdle[PM_MAX_CORES];  /* per-core idle deltas → per-core busy */
 static bool     s_snapReady;
 static PmStatSample* s_ring;
 static int s_ringCap, s_ringHead, s_ringCount;
@@ -704,7 +749,7 @@ struct cpuPrev { TaskHandle_t h; uint32_t run; };
 static cpuPrev* s_prevRun;
 static int      s_prevRunN, s_prevRunCap;
 static uint32_t s_prevWall;
-static uint32_t s_prevIdle0, s_prevIdle1;   /* per-core idle run-time baseline */
+static uint32_t s_prevIdle[PM_MAX_CORES];   /* per-core idle run-time baseline */
 #ifdef CONFIG_PM_PROFILING
 static int64_t  s_prevGrand[PM_MODE_COUNT];
 static bool     s_prevGrandValid;
@@ -724,21 +769,25 @@ static bool     s_prevGrandValid;
    caller that wants the per-task table, and it already samples for itself. */
 static void statsTick(bool driveSamplers = true) {
   uint32_t wall = (uint32_t)portGET_RUN_TIME_COUNTER_VALUE();
-  uint32_t run0 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(0);
-  uint32_t run1 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(1);
-
   uint32_t window = (s_prevWall && wall > s_prevWall) ? (wall - s_prevWall) : 0;
-  uint32_t idle0  = run0 - s_prevIdle0;
-  uint32_t idle1  = run1 - s_prevIdle1;
-  s_prevWall = wall; s_prevIdle0 = run0; s_prevIdle1 = run1;
-
-  if (!window) return;                        /* first tick: baseline only */
+  s_prevWall = wall;
 
   /* Any nonzero busy time rounds up to at least 1% so the graph always shows a
-     pixel for a core that did any work this second. */
-  unsigned b0 = 0, b1 = 0;
-  if (window > idle0) { b0 = (unsigned)((uint64_t)(window - idle0) * 100 / window); if (!b0) b0 = 1; }
-  if (window > idle1) { b1 = (unsigned)((uint64_t)(window - idle1) * 100 / window); if (!b1) b1 = 1; }
+     pixel for a core that did any work this second. A core the chip does not
+     have stays at 0. */
+  unsigned busy[PM_MAX_CORES] = {};
+  for (int c = 0; c < portNUM_PROCESSORS; c++) {
+    uint32_t run  = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(c);
+    uint32_t idle = run - s_prevIdle[c];
+    s_prevIdle[c] = run;
+    if (window > idle) {
+      busy[c] = (unsigned)((uint64_t)(window - idle) * 100 / window);
+      if (!busy[c]) busy[c] = 1;
+    }
+  }
+
+  if (!window) return;                        /* first tick: baseline only */
+  unsigned b0 = busy[0], b1 = busy[1];
 
   int sleepPct = 0, apbMaxPct = 0, cpuMaxPct = 0;
 #ifdef CONFIG_PM_PROFILING
@@ -796,7 +845,7 @@ static void statsTick(bool driveSamplers = true) {
     pmStatsAvgSet(avg);
     storageBegin();
     storageSet("sys.stats.cpu_pct.0", (int)b0);
-    storageSet("sys.stats.cpu_pct.1", (int)b1);
+    if (portNUM_PROCESSORS > 1) storageSet("sys.stats.cpu_pct.1", (int)b1);
     storageSet("sys.stats.SLEEP",   sleepPct);
     storageSet("sys.stats.APB_MAX", apbMaxPct);
     storageSet("sys.stats.CPU_MAX", cpuMaxPct);
@@ -822,7 +871,7 @@ static void statsFreeState() {
   free(s_snap);  s_snap = nullptr; s_snapN = 0;   s_snapReady = false;
   xSemaphoreGive(s_statsMux);
   free(s_prevRun); s_prevRun = nullptr; s_prevRunN = 0; s_prevRunCap = 0;
-  s_prevWall = 0; s_prevIdle0 = 0; s_prevIdle1 = 0;
+  s_prevWall = 0; memset(s_prevIdle, 0, sizeof s_prevIdle);
 #ifdef CONFIG_PM_PROFILING
   s_prevGrandValid = false;
 #endif
@@ -858,14 +907,14 @@ static void statsStart() {
   s_snap = nullptr; s_snapN = 0; s_snapReady = false;
   xSemaphoreGive(s_statsMux);
   s_prevRun = nullptr; s_prevRunN = 0; s_prevRunCap = 0;   /* freed at prior teardown */
-  s_prevWall = 0; s_prevIdle0 = 0; s_prevIdle1 = 0;
+  s_prevWall = 0; memset(s_prevIdle, 0, sizeof s_prevIdle);
 #ifdef CONFIG_PM_PROFILING
   s_prevGrandValid = false;
 #endif
   for (int i = 0; i < s_samplerN; i++) if (s_samplers[i].onStart) s_samplers[i].onStart();
   s_statsStop = false;
   s_statsRunning = true;
-  s_statsTask = spawnTask(statsTaskFn, "cpustat", 6144, nullptr, 1, 0, STACK_PSRAM);
+  s_statsTask = spawnTask(statsTaskFn, "cpustat", CONFIG_SPANGAP_STACK_CPUSTAT, nullptr, 1, 0, STACK_PSRAM);
   if (!s_statsTask) { statsFreeState(); s_statsRunning = false; }   /* spawn failed */
 }
 
@@ -933,9 +982,11 @@ int pmStatsHistory(PmStatSample* out, int max) {
    running (no Activity monitor watching). Two uxTaskGetSystemState walks a second
    apart into freshly-allocated buffers — it never touches the sampler's statics,
    so it can't race a sampler that starts mid-measurement. Returns a gp_alloc'd
-   cpuSnap[*outN] (caller frees) or nullptr on allocation failure. */
-static cpuSnap* topSample(int* outN, uint32_t* outWindow, uint32_t* outIdle0, uint32_t* outIdle1) {
-  *outN = 0; *outWindow = 0; *outIdle0 = 0; *outIdle1 = 0;
+   cpuSnap[*outN] (caller frees) or nullptr on allocation failure. outIdle[c] is
+   core c's idle-task delta, for every core the chip has. */
+static cpuSnap* topSample(int* outN, uint32_t* outWindow, uint32_t outIdle[PM_MAX_CORES]) {
+  *outN = 0; *outWindow = 0;
+  for (int c = 0; c < PM_MAX_CORES; c++) outIdle[c] = 0;
   struct Prev { TaskHandle_t h; uint32_t run; };
   int cap0 = (int)uxTaskGetNumberOfTasks() + 8;
   auto* raw0 = (TaskStatus_t*)gp_alloc(cap0 * sizeof(TaskStatus_t));
@@ -956,7 +1007,8 @@ static cpuSnap* topSample(int* outN, uint32_t* outWindow, uint32_t* outIdle0, ui
   int cnt = (int)uxTaskGetSystemState(raw, cap, &wall);
   auto* cur = (cpuSnap*)gp_alloc((cnt ? cnt : 1) * sizeof(cpuSnap));
   if (!cur) { free(raw); free(prev); return nullptr; }
-  uint32_t idle0 = 0, idle1 = 0;
+  TaskHandle_t idleTask[PM_MAX_CORES] = {};
+  for (int c = 0; c < portNUM_PROCESSORS; c++) idleTask[c] = xTaskGetIdleTaskHandleForCore(c);
   for (int i = 0; i < cnt; i++) {
     cur[i].h = raw[i].xHandle;
     safeStrncpy(cur[i].name, raw[i].pcTaskName, configMAX_TASK_NAME_LEN);
@@ -972,13 +1024,12 @@ static cpuSnap* topSample(int* outN, uint32_t* outWindow, uint32_t* outIdle0, ui
     for (int j = 0; j < cnt0; j++)
       if (prev[j].h == raw[i].xHandle) { p = prev[j].run; found = true; break; }
     cur[i].delta = found ? (raw[i].ulRunTimeCounter - p) : 0;
-    if      (strcmp(cur[i].name, "IDLE0") == 0) idle0 = cur[i].delta;
-    else if (strcmp(cur[i].name, "IDLE1") == 0) idle1 = cur[i].delta;
+    for (int c = 0; c < portNUM_PROCESSORS; c++)
+      if (raw[i].xHandle == idleTask[c]) outIdle[c] = cur[i].delta;
   }
   free(raw); free(prev);
   *outN = cnt;
   *outWindow = (wall > wall0) ? (wall - wall0) : 0;
-  *outIdle0 = idle0; *outIdle1 = idle1;
   return cur;
 }
 
@@ -1319,7 +1370,14 @@ static void topBlocks(const char* name, bool hex)
         return;
     }
 
-    constexpr size_t MAX_BLOCKS = 512;
+    /* Up to 512 blocks, fewer when the heap is too fragmented to hold that
+     * listing: a short listing of a starved heap beats none. */
+    size_t MAX_BLOCKS = 512;
+#if !CONFIG_SPIRAM
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t fits = largest > 1024 ? (largest - 1024) / sizeof(heap_task_block_t) : 0;
+    if (fits < MAX_BLOCKS) MAX_BLOCKS = fits < 16 ? 16 : fits;
+#endif
     auto* blocks = (heap_task_block_t*)gp_alloc(MAX_BLOCKS * sizeof(heap_task_block_t));
     if (!blocks) { free(raw); cliPrintf("top -b: out of memory\n"); return; }
 
@@ -1354,7 +1412,7 @@ static void topBlocks(const char* name, bool hex)
     for (size_t i = 0; i < n; i++) total += blocks[i].size;
     cliPrintf("%s: %u B of internal DRAM in %u blocks%s\n", name,
               (unsigned)total, (unsigned)n,
-              n == MAX_BLOCKS ? "  (LISTING TRUNCATED — raise MAX_BLOCKS)" : "");
+              n == MAX_BLOCKS ? "  (LISTING TRUNCATED)" : "");
     cliPrintf("(size spans a %u B owner stamp; payload is size-%u, TLSF-rounded)\n",
               (unsigned)OWNER, (unsigned)OWNER);
 
@@ -1474,7 +1532,7 @@ static void cmdTop(const char* args) {
        stats lock — no sampling window of our own. When nobody's watching, the
        sampler is torn down, so take a private one-second sample and free it right
        after, leaving no sampling buffers alive on an idle node. */
-    int n2 = 0; uint32_t deltaTotal = 0, idle0 = 0, idle1 = 0;
+    int n2 = 0; uint32_t deltaTotal = 0, idle[PM_MAX_CORES] = {};
     cpuSnap* localSnap = nullptr;
     /* The 1 Hz sampler no longer keeps a per-task table — the walk that built it
        stops every interrupt on the device for as long as it takes — so `top`
@@ -1482,7 +1540,7 @@ static void cmdTop(const char* args) {
     const bool live = false;
     if (live && !s_snapReady) { cliPrintf("top: CPU stats warming up, retry in ~1s\n"); return; }
     if (!live) {
-        localSnap = topSample(&n2, &deltaTotal, &idle0, &idle1);
+        localSnap = topSample(&n2, &deltaTotal, idle);
         if (!localSnap) { cliPrintf("top: sampling unavailable\n"); return; }
     }
     xSemaphoreTake(s_statsMux, portMAX_DELAY);
@@ -1491,7 +1549,10 @@ static void cmdTop(const char* args) {
         cliPrintf("top: CPU stats warming up, retry in ~1s\n"); return;
     }
     const cpuSnap* src = live ? s_snap : localSnap;
-    if (live) { n2 = s_snapN; deltaTotal = s_snapWindow; idle0 = s_snapIdle0; idle1 = s_snapIdle1; }
+    if (live) {
+        n2 = s_snapN; deltaTotal = s_snapWindow;
+        for (int c = 0; c < PM_MAX_CORES; c++) idle[c] = s_snapIdle[c];
+    }
     const int maxSnap = n2 + 4;   /* +headroom for the addAgg pseudo-rows */
     auto* s2 = (snap*)gp_alloc(maxSnap * sizeof(snap));
     if (!s2) { xSemaphoreGive(s_statsMux); free(localSnap); cliPrintf("top: out of memory\n"); return; }
@@ -1606,7 +1667,7 @@ static void cmdTop(const char* args) {
                   "Task", "Core", "Pri", "CPU%", "DRAM%", "PSRAM%");
     for (int i = 0; i < n2; i++) {
         if (strncmp(s2[i].name, "IDLE", 4) == 0) continue;
-        char drNum[16], drPct[10], psNum[16], psPct[10];
+        char drNum[16], drPct[16], psNum[16], psPct[16];
         fmtMem(drNum, sizeof(drNum), drPct, sizeof(drPct), s2[i].dram, totalDram);
         fmtMem(psNum, sizeof(psNum), psPct, sizeof(psPct), s2[i].psram, totalPsram);
         if (s2[i].h == nullptr) {     /* pre-sched / (deleted): no CPU/stack to show */
@@ -1642,11 +1703,12 @@ static void cmdTop(const char* args) {
     /* Per-core CPU busy: deltaTotal on SMP FreeRTOS is wall-time ticks (not
      * summed across cores), so each IDLE task's delta is its core's idle
      * fraction of that same window. */
-    unsigned b0 = (deltaTotal > idle0) ? (unsigned)((deltaTotal - idle0) * 1000 / deltaTotal) : 0;
-    unsigned b1 = (deltaTotal > idle1) ? (unsigned)((deltaTotal - idle1) * 1000 / deltaTotal) : 0;
     cliPrintf("\nTotal CPU:\n");
-    cliPrintf("  core0: %u.%u%%\n", b0/10, b0%10);
-    cliPrintf("  core1: %u.%u%%\n", b1/10, b1%10);
+    for (int c = 0; c < portNUM_PROCESSORS; c++) {
+        unsigned b = (deltaTotal > idle[c])
+                   ? (unsigned)((deltaTotal - idle[c]) * 1000 / deltaTotal) : 0;
+        cliPrintf("  core%d: %u.%u%%\n", c, b/10, b%10);
+    }
 
     /* Used = allocated heap = total - free, from the same caps the Heap table
      * prints, so used + free == total and this can't disagree with the free line

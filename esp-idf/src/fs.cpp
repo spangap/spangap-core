@@ -610,7 +610,7 @@ static int proxyOp(fs_op_t& req) {
 
 static constexpr uint16_t FS_STREAM_PORT = 2;
 #define FS_STREAM_MAX_HANDLES 2
-#define FS_STREAM_BUF_SIZE    16384
+#define FS_STREAM_BUF_SIZE    CONFIG_SPANGAP_FS_STREAM_BUF
 
 struct fs_stream_open_t {
     char     path[80];
@@ -724,7 +724,7 @@ int fs_open_stream(const char* path, const char* mode,
 
 static constexpr uint16_t FS_READ_PORT = 3;
 #define FS_READ_MAX_HANDLES 2
-#define FS_READ_BUF_SIZE    (512 * 1024)
+#define FS_READ_BUF_SIZE    CONFIG_SPANGAP_FS_READ_BUF
 
 struct fs_read_open_t {
     char     path[80];
@@ -1010,8 +1010,12 @@ bool fs_mount_sd(void) {
     static_assert(CONFIG_SPANGAP_SDCARD_SPI_HOST == 2 ||
                   CONFIG_SPANGAP_SDCARD_SPI_HOST == 3,
                   "SPANGAP_SDCARD_SPI_HOST must be 2 (SPI2) or 3 (SPI3)");
+#if SOC_SPI_PERIPH_NUM > 2
     spi_host_device_t host_id =
         (CONFIG_SPANGAP_SDCARD_SPI_HOST == 2) ? SPI2_HOST : SPI3_HOST;
+#else
+    spi_host_device_t host_id = SPI2_HOST;   /* Kconfig limits the host to SPI2 */
+#endif
     esp_err_t br = spiHelperInitBus(host_id, &bus);
     if (br != ESP_OK) {
         warn("SD: SPI bus init failed: %s", esp_err_to_name(br));
@@ -1563,13 +1567,13 @@ void fs_init() {
      * FAT/SDMMC still serializes, but FreeRTOS scheduling lets the aux task
      * run between chunks. */
     fsReady = xSemaphoreCreateBinary();
-    fsWorkerHandle = spawnTask(fsWorkerFn, "fs", 5120, nullptr, 1, 1, STACK_DRAM);
+    fsWorkerHandle = spawnTask(fsWorkerFn, "fs", CONFIG_SPANGAP_STACK_FS, nullptr, 1, 1, STACK_DRAM);
     xSemaphoreTake(fsReady, portMAX_DELAY);
     vSemaphoreDelete(fsReady);
     fsReady = nullptr;
 
     fsStreamsReady = xSemaphoreCreateBinary();
-    fsStreamsHandle = spawnTask(fsStreamsFn, "fs_strm", 5120, nullptr, 1, 1, STACK_DRAM);
+    fsStreamsHandle = spawnTask(fsStreamsFn, "fs_strm", CONFIG_SPANGAP_STACK_FS_STRM, nullptr, 1, 1, STACK_DRAM);
     xSemaphoreTake(fsStreamsReady, portMAX_DELAY);
     vSemaphoreDelete(fsStreamsReady);
     fsStreamsReady = nullptr;

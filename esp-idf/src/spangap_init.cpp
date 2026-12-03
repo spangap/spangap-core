@@ -25,11 +25,14 @@
 #include <ctime>
 #include "esp_mac.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 /* The state store's own format call and the bootloader watchdog are both
  * flash-and-silicon; the host has neither. */
 #if !CONFIG_IDF_TARGET_LINUX
 #include "esp_littlefs.h"
 #include "hal/wdt_hal.h"
+/* src/panic_record.c: logs the record the panic handler left in RTC memory. */
+extern "C" void panicRecordReport(int resetWasPanic);
 #endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -693,8 +696,13 @@ extern "C" void spangapPostAppInit(void) {
      * the persist worker, so this must run here (post-init, storage task up), not
      * in the early spangapInit(). */
     {
-        const char* reason = resetReasonStr(esp_reset_reason());
+        esp_reset_reason_t rr = esp_reset_reason();
+        const char* reason = resetReasonStr(rr);
         info("reset reason: %s", reason);
+#if !CONFIG_IDF_TARGET_LINUX
+        panicRecordReport(rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+                          rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT);
+#endif
         storageSet("s.sys.reset_reason", reason);
         storageSave();
     }
@@ -714,7 +722,9 @@ extern "C" void spangapPostAppInit(void) {
     storageSet("sys.boot_complete", 1);
 
     logApplyLevels();
-    info("spangap ready\n");
+    info("spangap ready (internal heap %u free, %u largest block)\n",
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     /* A factory reset starts here and needs no client: bring up the band, start
      * wiping, and serve the estimate page to whoever turns up. That is what

@@ -1,16 +1,17 @@
-description: "spangap core: runtime, networking, web/auth/TLS, storage, log/CLI, ITS, WebRTC plumbing for ESP32-S3 and ESP32-P4 device apps."
+description: "spangap core: runtime, networking, web/auth/TLS, storage, log/CLI, ITS, WebRTC plumbing for ESP32-S3, ESP32-P4 and ESP32-C3 device apps."
 url: https://github.com/spangap/spangap
 version: "0.1.0"
 license: "Apache-2.0"
 targets:
   - esp32s3
   - esp32p4
+  - esp32c3
   - linux
 dependencies:
   idf:
     version: ">=5.5"
-  # mDNS, LittleFS and TinyUSB are chip-only: none of them has a linux target,
-  # and none of their call sites is compiled for the host.
+  # mDNS and LittleFS are chip-only: neither has a linux target, and none of
+  # their call sites is compiled for the host.
   espressif/mdns:
     version: "^1.5.0"
     rules:
@@ -23,11 +24,12 @@ dependencies:
   # USB-Serial-JTAG controller. Fetched unconditionally — a dependency here
   # cannot be conditioned on a CONFIG_ symbol — but only on the link line under
   # CONFIG_SPANGAP_USB_CDC (see CMakeLists.txt), so a default build carries none
-  # of its code or .bss.
+  # of its code or .bss. Only on the chips with a USB On-The-Go controller,
+  # which are the targets esp_tinyusb itself lists.
   espressif/esp_tinyusb:
     version: "^2.2"
     rules:
-      - if: "target != linux"
+      - if: "target in [esp32s3, esp32p4]"
   # The ESP32-P4 has no radio. IDF gives it the esp_wifi headers and nothing
   # behind them; esp_wifi_remote supplies the calls and forwards each one over
   # ESP-Hosted to the co-processor that does have one. Here rather than in

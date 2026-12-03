@@ -8,6 +8,7 @@
 #include "its.h"
 #include "storage.h"
 #include "compat.h"
+#include "mem.h"
 #include "fs.h"
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -28,11 +29,25 @@
 #include <dirent.h>
 #include <unistd.h>
 
+#if !CONFIG_IDF_TARGET_LINUX
+/* Run fn on every core: a debug register belongs to the core that writes it.
+ * One core needs no IPC (and has none). */
+static void runOnEveryCore(void (*fn)(void*)) {
+#if CONFIG_FREERTOS_UNICORE
+  fn(nullptr);
+#else
+  for (int c = 0; c < portNUM_PROCESSORS; c++) esp_ipc_call_blocking(c, fn, nullptr);
+#endif
+}
+#endif
+
 /* ---- Log input ring buffer ---- */
 
 static bool logInited = false;
 
-#define LOG_RING_SIZE 8192
+#define LOG_RING_SIZE CONFIG_SPANGAP_LOG_RING
+static_assert((LOG_RING_SIZE & (LOG_RING_SIZE - 1)) == 0,
+              "CONFIG_SPANGAP_LOG_RING must be a power of two (free-running indices)");
 static uint8_t  logRing[LOG_RING_SIZE];   /* static DRAM — no heap alloc to corrupt */
 static volatile uint32_t logRingHead = 0; /* write position (writers) */
 static volatile uint32_t logRingTail = 0; /* read position (log task only) */
@@ -194,9 +209,10 @@ static void logFileOpen(const char* path) {
         if (!warned) { warn("logfile: no SD card, log file disabled\n"); warned = true; }
         return;
     }
-    /* Stream buffer 16KB, fs worker drains once 4KB have accumulated —
-     * batches ~4KB per fs_write instead of per-line. */
-    int h = fs_open_stream(path, "a", 16384, 4096);
+    /* The largest stream buffer fs offers; the fs worker drains once a
+     * quarter of it has accumulated — batched fs_writes instead of per-line. */
+    int h = fs_open_stream(path, "a", CONFIG_SPANGAP_FS_STREAM_BUF,
+                           CONFIG_SPANGAP_FS_STREAM_BUF / 4);
     if (h < 0) return;
     logFile = h;
     safeStrncpy(logFilePath, path, sizeof(logFilePath));
@@ -677,8 +693,8 @@ static void logPasteBack(int handle, long backlogBytes, bool ansi) {
   fs_seek(f, offset, SEEK_SET);
 
   /* Read the whole tail chunk in one go — one ITS roundtrip instead of ~50K.
-   * PSRAM buffer so we don't eat DRAM. */
-  char* in = (char*)heap_caps_malloc(want + 1, MALLOC_CAP_SPIRAM);
+   * gp_alloc: PSRAM where there is any, so it doesn't eat DRAM. */
+  char* in = (char*)gp_alloc(want + 1);
   if (!in) { fs_close(f); return; }
   size_t got = fs_read(in, 1, want, f);
   fs_close(f);
@@ -686,7 +702,7 @@ static void logPasteBack(int handle, long backlogBytes, bool ansi) {
   in[got] = '\0';
 
   /* Worst case output: every line gets ~40 bytes of ANSI codes. Overallocate. */
-  char* out = (char*)heap_caps_malloc(got * 2 + 64, MALLOC_CAP_SPIRAM);
+  char* out = (char*)gp_alloc(got * 2 + 64);
   if (!out) { heap_caps_free(in); return; }
 
   char tsColor[24];
@@ -1014,18 +1030,17 @@ static void logTaskFn(void* arg) {
 
 #if CONFIG_SPANGAP_WATCH_ADDR
   /* Debug: arm a HW STORE watchpoint over a 16-byte window around the UAF
-   * address (from SPANGAP_HEAP_INTEGRITY_POLL's CORRUPT HEAP line) on BOTH
-   * cores, so the corrupting write faults with the writer's backtrace.
-   * esp_cpu_set_watchpoint programs the calling core's debug regs, so we run
-   * it on each core via IPC. Slot 1 (slot 0 left for IDF/panic). */
+   * address (from SPANGAP_HEAP_INTEGRITY_POLL's CORRUPT HEAP line) on every
+   * core, so the corrupting write faults with the writer's backtrace.
+   * esp_cpu_set_watchpoint programs the calling core's debug regs, so it runs
+   * on each core. Slot 1 (slot 0 left for IDF/panic). */
   {
     auto armWp = [](void*) {
       uintptr_t a = (uintptr_t)CONFIG_SPANGAP_WATCH_ADDR & ~(uintptr_t)0xF;
       esp_cpu_set_watchpoint(1, (void*)a, 16, ESP_CPU_WATCHPOINT_STORE);
     };
-    esp_ipc_call_blocking(0, armWp, nullptr);
-    esp_ipc_call_blocking(1, armWp, nullptr);
-    info("watch: armed STORE watchpoint @ 0x%08x (16B, slot 1) on both cores",
+    runOnEveryCore(armWp);
+    info("watch: armed STORE watchpoint @ 0x%08x (16B, slot 1) on every core",
          (unsigned)((uintptr_t)CONFIG_SPANGAP_WATCH_ADDR & ~(uintptr_t)0xF));
   }
 #endif
@@ -1229,7 +1244,7 @@ void logInit() {
    * directory iteration via fs_opendir/readdir/closedir). The DRAM ring buffer is
    * accessed via spinlock from any caller; cache-disable windows freeze this task. */
   logReadySem = xSemaphoreCreateBinary();
-  logTaskHandle = spawnTask(logTaskFn, "log", 6144, nullptr, 1, 1);
+  logTaskHandle = spawnTask(logTaskFn, "log", CONFIG_SPANGAP_STACK_LOG, nullptr, 1, 1);
   /* Block until log task has its ITS server open — otherwise the serial task
    * (created right after by cliInit) races and its initial connectLog fails. */
   xSemaphoreTake(logReadySem, portMAX_DELAY);
@@ -1492,7 +1507,7 @@ static void cmdLogrotate(const char* a) {
 
     time_t cutoff = now - (time_t)days * 86400;
     constexpr int MAX = 256;
-    auto* listing = (fs_listing_t*)heap_caps_malloc(MAX * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+    auto* listing = (fs_listing_t*)gp_alloc(MAX * sizeof(fs_listing_t));
     if (!listing) return;
     int n = fs_listdir(dir, listing, MAX);
     int deleted = 0;
@@ -1514,12 +1529,12 @@ void logRegisterCmds() {
     cliRegisterCmd("logrotate", cmdLogrotate);
 #if !CONFIG_IDF_TARGET_LINUX
     /* `watch <addr>` / `watch off` — a hardware STORE watchpoint over the
-     * 16 bytes around <addr>, on both cores, armed at runtime. `peek <addr> [n]`
+     * 16 bytes around <addr>, on every core, armed at runtime. `peek <addr> [n]`
      * prints n words from <addr>. Debug tools for memory that changes when it
      * should not. */
     cliRegisterCmd("watch", [](const char* a) {
         if (cliWantsHelp(a)) {
-            cliPrintf("%-*s HW store watchpoint, both cores\n", CLI_HELP_COL, "watch <addr>|off");
+            cliPrintf("%-*s HW store watchpoint, every core\n", CLI_HELP_COL, "watch <addr>|off");
             return;
         }
         static uintptr_t s_watch;
@@ -1529,8 +1544,7 @@ void logRegisterCmds() {
             if (s_watch) esp_cpu_set_watchpoint(1, (void*)s_watch, 16, ESP_CPU_WATCHPOINT_STORE);
             else         esp_cpu_clear_watchpoint(1);
         };
-        esp_ipc_call_blocking(0, arm, nullptr);
-        esp_ipc_call_blocking(1, arm, nullptr);
+        runOnEveryCore(arm);
         if (s_watch) cliPrintf("watching 0x%08x..0x%08x\n", (unsigned)s_watch, (unsigned)s_watch + 15);
         else         cliPrintf("watch off\n");
     });

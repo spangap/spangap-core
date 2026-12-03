@@ -524,13 +524,14 @@ static bool atomicWriteFile(const char* path, const void* data, size_t len,
 
 /* ---- gzip storage files (ROM miniz) ----
  *
- * Storage JSON is persisted gzip-compressed: JSON compresses ~5-10×, and the
- * single fs worker + SD/flash write windows are the system's stall source —
- * a smaller file shortens the blocking write far more than deflate costs on
- * the (background) saving task. Reads accept BOTH <base>.gz and plain <base>
- * (legacy files, hand-placed files, factory seeds); writes only ever produce
- * <base>.gz and remove the plain sibling so the stale format can't shadow
- * newer data on the next read.
+ * Storage JSON is persisted gzip-compressed under CONFIG_SPANGAP_STORAGE_GZIP:
+ * JSON compresses ~5-10×, and the single fs worker + SD/flash write windows
+ * are the system's stall source — a smaller file shortens the blocking write
+ * far more than deflate costs on the (background) saving task. Without it
+ * (no PSRAM to hold the compressor) files are written plain. Reads accept
+ * BOTH <base>.gz and plain <base> (hand-placed files, factory seeds, a backup
+ * from the other kind of build), .gz first; a write removes the sibling of the
+ * other format so a stale copy can't shadow newer data on the next read.
  *
  * The ROM one-shot entry points (tdefl/tinfl *_mem_to_mem/_to_heap) are
  * deliberately avoided: they place an ~11 KB tinfl_decompressor on the caller
@@ -545,6 +546,7 @@ static bool atomicWriteFile(const char* path, const void* data, size_t len,
  * default; the save worker pays the CPU, the fs worker saves the I/O. */
 #define GZ_TDEFL_FLAGS (32 | TDEFL_GREEDY_PARSING_FLAG)
 
+#if CONFIG_SPANGAP_STORAGE_GZIP
 /** Compress `in[inLen]` into a malloc'd gzip stream. NULL on failure. */
 static uint8_t* gzDeflate(const void* in, size_t inLen, size_t* outLen) {
   /* Raw-deflate worst case is a hair over input (stored blocks: 5 B/64 KB);
@@ -573,6 +575,7 @@ static uint8_t* gzDeflate(const void* in, size_t inLen, size_t* outLen) {
   *outLen = GZ_HDR_LEN + outSz + GZ_FOOT_LEN;
   return out;
 }
+#endif
 
 /** Inflate a gzip stream into a malloc'd NUL-terminated string. NULL on any
  *  malformation (bad magic, truncation, CRC mismatch, size lie), and NULL
@@ -641,13 +644,15 @@ static char* readJsonFile(const char* path) {
   return readFileStr(path);
 }
 
-/** Write a storage JSON file: gzip to `<path>.gz` (atomic), falling back to
- *  plain `<path>` if compression fails. On success remove the other-format
- *  sibling so a stale copy can't shadow this write on the next read. */
-static bool atomicWriteJsonGz(const char* path, const char* text,
-                              const char* bakBase = nullptr) {
+/** Write a storage JSON file: gzip to `<path>.gz` (atomic) under
+ *  CONFIG_SPANGAP_STORAGE_GZIP, plain `<path>` without it or if compression
+ *  fails. On success remove the other-format sibling so a stale copy can't
+ *  shadow this write on the next read. */
+static bool atomicWriteJsonFile(const char* path, const char* text,
+                                const char* bakBase = nullptr) {
   std::string gzPath = std::string(path) + ".gz";
   std::string bakGz  = bakBase ? std::string(bakBase) + ".gz" : std::string();
+#if CONFIG_SPANGAP_STORAGE_GZIP
   size_t gzLen = 0;
   uint8_t* gz = gzDeflate(text, strlen(text), &gzLen);
   if (gz) {
@@ -658,6 +663,7 @@ static bool atomicWriteJsonGz(const char* path, const char* text,
     return false;
   }
   warn("storage: gzip failed, writing %s uncompressed\n", path);
+#endif
   if (!atomicWriteFile(path, text, strlen(text), bakBase)) return false;
   if (bakBase) fs_rename(gzPath.c_str(), bakGz.c_str());   /* no-op when absent */
   fs_remove(gzPath.c_str());
@@ -756,7 +762,7 @@ static void writeExternalFile(const external_t& ext) {
   if (!text) return;
   {
     int64_t t0 = esp_timer_get_time();
-    atomicWriteJsonGz(ext.path.c_str(), text);
+    atomicWriteJsonFile(ext.path.c_str(), text);
     flushNoteFile(ext.path.c_str(), esp_timer_get_time() - t0);
   }
   cJSON_free(text);
@@ -803,7 +809,7 @@ static void writeSettingsFileOnly() {
   if (!text) return;
   {
     int64_t t0 = esp_timer_get_time();
-    atomicWriteJsonGz(fsStatePath(ROOT_JSON_PATH).c_str(), text,
+    atomicWriteJsonFile(fsStatePath(ROOT_JSON_PATH).c_str(), text,
                       fsStatePath(ROOT_BAK_PATH).c_str());
     flushNoteFile(ROOT_JSON_PATH, esp_timer_get_time() - t0);
   }
@@ -1027,11 +1033,11 @@ static void startSaveTimer() {
 
 /* ---- Config change subscriptions ---- */
 
-/* Sized for the whole-kitchen-sink build: a full mesh + IP + LCD image registers
- * ~135 subscriptions before the settings UI binds a single row, so the table has
- * to clear that with room for the per-widget binds a settings page adds. One row
- * is ~32 B, so the headroom is a few KB of DRAM. */
-#define STORAGE_MAX_SUBS     256
+/* A full mesh + IP + LCD image registers ~135 subscriptions before the settings
+ * UI binds a single row, so the table has to clear that with room for the
+ * per-widget binds a settings page adds. One row is ~36 B of static DRAM, which
+ * is why a chip without PSRAM keeps a smaller table (SPANGAP_STORAGE_MAX_SUBS). */
+#define STORAGE_MAX_SUBS     CONFIG_SPANGAP_STORAGE_MAX_SUBS
 /* STORAGE_CHANGE_PORT in storage.h */
 
 struct storage_sub_t {
@@ -1606,6 +1612,8 @@ static sdb_reg* sdbInstancesUnderLocked(const char* prefix, std::vector<sdb_inst
             size_t nl = strlen(ent.name);
             if (nl > 6 && strcmp(ent.name + nl - 6, ".db.gz") == 0)
               stems.insert(std::string(ent.name, nl - 6));
+            else if (nl > 3 && strcmp(ent.name + nl - 3, ".db") == 0)   /* plain form */
+              stems.insert(std::string(ent.name, nl - 3));
           }
           fs_closedir(dh);
         }
@@ -1713,16 +1721,31 @@ static void storageDbFlushDirty() {
   deletes = std::move(g_sdbPendingDeletes);
   g_sdbPendingDeletes.clear();
   CFG_UNLOCK();
-  for (auto& p : deletes) fs_remove(p.c_str());
+  for (auto& p : deletes) {   /* both forms: a lingering one would resurrect the store */
+    fs_remove(sdbGzPath(p).c_str());
+    fs_remove(sdbPlainPath(p).c_str());
+  }
   for (auto& j : jobs) {
+#if CONFIG_SPANGAP_STORAGE_GZIP
+    const std::string target = sdbGzPath(j.path);
     size_t gzLen = 0;
     uint8_t* gz = sdbGzDeflate(j.raw, j.len, &gzLen);
     free(j.raw);
     if (!gz) { warn("storage_db: deflate %s failed\n", j.path.c_str()); continue; }
-    std::string tmp = j.path + ".new";
+#else
+    const std::string target = sdbPlainPath(j.path);
+    size_t gzLen = j.len;
+    uint8_t* gz = j.raw;
+#endif
+    std::string tmp = target + ".new";
     int64_t t0 = esp_timer_get_time();
-    if (atomicWriteFile(tmp.c_str(), gz, gzLen)) fs_rename(tmp.c_str(), j.path.c_str());
-    flushNoteFile(j.path.c_str(), esp_timer_get_time() - t0);
+    if (atomicWriteFile(tmp.c_str(), gz, gzLen)) {
+      fs_rename(tmp.c_str(), target.c_str());
+#if !CONFIG_SPANGAP_STORAGE_GZIP
+      fs_remove(sdbGzPath(j.path).c_str());   /* a read prefers it: it must not linger */
+#endif
+    }
+    flushNoteFile(target.c_str(), esp_timer_get_time() - t0);
     free(gz);
   }
 }
@@ -3305,6 +3328,8 @@ void storageRegisterCmds() {
  * s.<...>.<64-char-hash>) adds around its payload, since the per-unit size
  * below is an estimate and not the exact printed length. */
 static constexpr size_t DC_DUMP_MAX   = 14000;
+static_assert(DC_DUMP_MAX + 2048 <= CONFIG_SPANGAP_STORAGE_DC_MSG_MAX,
+              "a dump chunk and its wrapper must fit the storage DC message guard");
 static constexpr int    DC_DUMP_DEPTH = 32;     /* cfgRoot nests ~9 deep */
 
 /* The full dump is pre-serialized into chunks (dcBuildDump) and streamed from
@@ -3836,12 +3861,13 @@ static void dcPumpDump() {
     if (dcHandle < 0) return;
     if (dcDumpPending && !s_dumpBuilding.load(std::memory_order_acquire)) {
         /* Kick the off-actor build. Core 0 (it has headroom; core 1 carries the
-         * UI + actors); 16 KB stack for cJSON_Duplicate's recursion. */
+         * UI + actors); the stack is sized for cJSON_Duplicate's recursion. */
         s_dumpStaging.clear();
         s_dumpDone.store(false, std::memory_order_relaxed);
         s_dumpBuildGen = s_dumpGen.load(std::memory_order_relaxed);
         s_dumpBuilding.store(true, std::memory_order_release);
-        if (!spawnTask(dumpBuilderFn, "storage_dump", 16384, nullptr, 1, 0, STACK_PSRAM)) {
+        if (!spawnTask(dumpBuilderFn, "storage_dump", CONFIG_SPANGAP_STACK_STORAGE_DUMP,
+                       nullptr, 1, 0, STACK_PSRAM)) {
             s_dumpBuilding.store(false, std::memory_order_release);
             warn("dump builder spawn failed — retrying next pass\n");
         }
@@ -4034,23 +4060,20 @@ static void storageTaskFn(void* arg) {
      * (they run on this task and fast-path). */
     itsServerInit(CONFIG_SPANGAP_STORAGE_OP_MSG_MAX, CONFIG_SPANGAP_STORAGE_NOTIFY_INBOX);
     itsOnAux(STORAGE_OP_PORT, onStorageOp);   /* receive config write op lists */
-    /* Packet-mode: each DC message is one JSON body (dump, patch, ping).
-     * toSize=48K holds the largest browser-originated patch — the IANA
-     * timezone DB is ~40K when flattened. fromSize=16K: the full dump now
-     * STREAMS as multiple chunks (dcBuildDump/dcPumpDump), so the server→client
-     * buffer no longer has to hold the whole config tree — the saved-announce
-     * stores (rnsd, lxmf) blow past any fixed cap. SCTP fragments both on the
-     * wire; the webrtc router reassembles inbound into one packet. */
     /* Packet link (ITS_PACKET): each DC message is one heap-borrowed JSON body
-     * (dump chunk, patch, ping). toCap 64K = browser→device patch window;
-     * fromCap 256K = device→browser dump/patch window (lazy — idle ≈ 0, not a
-     * permanent reservation). maxMsg 256K is the per-message size guard, now at
-     * the lifted browser ceiling (SDP a=max-message-size:262144) so a single
-     * large config patch (e.g. a big Nomad page) rides one message; the router
-     * reassembles inbound SCTP fragments into one packet and sizes its recv
-     * buffer from this guard (D7). DC_PATCH_MAX derives from it below. */
-    itsServerPortOpen(STORAGE_CONFIG_PORT, ITS_PACKET, 1, 65536, 262144,
-                      /*depth=*/0, /*maxMsg=*/262144);
+     * (dump chunk, patch, ping). The full dump streams as multiple chunks
+     * (dcBuildDump/dcPumpDump), so no window has to hold the whole tree. toCap
+     * = browser→device patch window; fromCap = device→browser dump/patch window
+     * (lazy — idle ≈ 0, not a permanent reservation). maxMsg is the
+     * per-message size guard; with PSRAM it is the browser ceiling (SDP
+     * a=max-message-size), so a single large config patch (e.g. a big Nomad
+     * page) rides one message. The webrtc router reassembles inbound SCTP
+     * fragments into one packet and sizes its receive buffer from this guard,
+     * so on a chip without PSRAM it stays small. */
+    itsServerPortOpen(STORAGE_CONFIG_PORT, ITS_PACKET, 1,
+                      CONFIG_SPANGAP_STORAGE_DC_TO_WINDOW,
+                      CONFIG_SPANGAP_STORAGE_DC_FROM_WINDOW,
+                      /*depth=*/0, /*maxMsg=*/CONFIG_SPANGAP_STORAGE_DC_MSG_MAX);
     itsServerOnConnect(STORAGE_CONFIG_PORT, storageItsConnect);
     itsServerOnDisconnect(STORAGE_CONFIG_PORT, storageItsDisconnect);
 
@@ -4124,16 +4147,16 @@ void storageInit() {
     /* persist worker: owns the blocking fs writes + gzip so the storage task's
      * poll loop never stalls on them. Spawn before the storage task so it's ready
      * for the first save poke (the save timer can only fire 60s+ after boot). */
-    saveWorkerHandle = spawnTask(saveWorkerFn, "storage_save", 8192, nullptr, 1, 0);
+    saveWorkerHandle = spawnTask(saveWorkerFn, "storage_save", CONFIG_SPANGAP_STACK_STORAGE_SAVE, nullptr, 1, 0);
 
     /* notify worker: owns the blocking remote-subscriber CHANGED sends so a
      * flooded subscriber can't stall the storage actor's op-inbox drain. Spawn
      * before the storage task so its first subscribe/change dispatches here. */
     notifyQueueMux = xSemaphoreCreateMutex();
-    notifyWorkerHandle = spawnTask(notifyWorkerFn, "storage_ntfy", 8192, nullptr, 1, 0);
+    notifyWorkerHandle = spawnTask(notifyWorkerFn, "storage_ntfy", CONFIG_SPANGAP_STACK_STORAGE_NTFY, nullptr, 1, 0);
 
     /* storage task: PSRAM stack (config WS + ITS, no direct file I/O) */
-    storageHandle = spawnTask(storageTaskFn, "storage", 8192, nullptr, 1, 0);
+    storageHandle = spawnTask(storageTaskFn, "storage", CONFIG_SPANGAP_STACK_STORAGE, nullptr, 1, 0);
 
     /* Flush any dirt storageLoad left behind (the lxmf monolith split marks
      * externals dirty + pendingDelete + rootDirty). Normal boots have none —

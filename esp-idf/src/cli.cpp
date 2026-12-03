@@ -220,7 +220,9 @@ struct cli_edit {
 #define CLI_LINE_MAX 4096
 
 /* CLI ITS server: per-slot state */
-#define CLI_MAX_CLIENTS 10   /* up to 8 TCP + 2 DC (browser session + on-device CLI) */
+/* Serial console, TCP sessions and DataChannel sessions (browser terminal,
+ * on-device CLI) together. */
+#define CLI_MAX_CLIENTS CONFIG_SPANGAP_CLI_MAX_CLIENTS
 PSRAM_BSS static struct cli_slot_t {
     int itsHandle;
     cli_edit edit;
@@ -803,7 +805,7 @@ static void cliTabComplete(cli_edit& e, cli_write_fn write) {
 
   size_t prefixLen = strlen(prefix);
   constexpr int MAX = 128;
-  auto* listing = (fs_listing_t*)heap_caps_malloc(MAX * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+  auto* listing = (fs_listing_t*)gp_alloc(MAX * sizeof(fs_listing_t));
   if (!listing) return;
   int n = fs_listdir(dirPath, listing, MAX);
   char match[128] = {};
@@ -1070,7 +1072,33 @@ static void cliEditChar(cli_edit& e, char c, cli_write_fn write) {
 
 /* ---- CLI command dispatcher ---- */
 
+static void cliProcessOne(const char* line);
+
+/* Semicolons separate commands, run in order. A loop, not recursion: every
+ * command runs one frame below this one however many the line holds, so a long
+ * `a; b; c; ...` costs no more stack than its deepest single command. */
 void cliProcess(const char* line) {
+  while (*line == ' ') line++;
+  std::string trimmed(line);
+  while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n' ||
+                              trimmed.back() == ' '  || trimmed.back() == '\t'))
+    trimmed.pop_back();
+  if (trimmed.empty() || trimmed[0] == '#') return;
+  size_t start = 0;
+  for (;;) {
+    size_t semi = trimmed.find(';', start);
+    std::string part = trimmed.substr(start, semi == std::string::npos ? std::string::npos
+                                                                        : semi - start);
+    /* A '#' opening a command comments out the rest of the line. */
+    size_t first = part.find_first_not_of(' ');
+    if (first != std::string::npos && part[first] == '#') break;
+    cliProcessOne(part.c_str());
+    if (semi == std::string::npos) break;
+    start = semi + 1;
+  }
+}
+
+static void cliProcessOne(const char* line) {
   while (*line == ' ') line++;
   std::string trimmed(line);
   while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n' ||
@@ -1078,14 +1106,6 @@ void cliProcess(const char* line) {
     trimmed.pop_back();
   line = trimmed.c_str();          /* points into `trimmed` for the rest of the fn */
   if (*line == '#' || *line == '\0') return;
-  /* Semicolon: split and execute each part */
-  const char* semi = strchr(line, ';');
-  if (semi) {
-    std::string part(line, (size_t)(semi - line));
-    cliProcess(part.c_str());
-    cliProcess(semi + 1);
-    return;
-  }
   /* Alias expansion: if the first word names a stored alias
    * (s.cli.aliases.<word>), replace it with the alias value and append
    * everything after the word as extra arguments. Done once — the expansion
@@ -1829,6 +1849,9 @@ static const uint8_t rpcMagic[4] = { 0xF5, 'S', 'G', 0x01 };
  * of making PSRAM a dependency of the transport — every reply a host actually
  * reads fits in a screenful, and truncation has defined behaviour below. */
 #define RPC_CAP_INTERNAL  (8 * 1024)
+/* Smallest internal reply buffer worth taking from a fragmented heap; half of
+ * it is left in the largest block for whatever the command itself allocates. */
+#define RPC_CAP_MIN       1024
 /* No progress for this long abandons the frame and resyncs on the magic. What
  * this guards against is a corrupted length — a flaky cable, not an adversary —
  * leaving the device allocated and waiting for bytes that never arrive. */
@@ -1845,6 +1868,10 @@ static char* rpcAlloc(size_t want, size_t* got) {
     }
 #endif
     size_t small = want < RPC_CAP_INTERNAL ? want : (size_t)RPC_CAP_INTERNAL;
+    /* A fragmented heap answers with what its largest block holds, so the
+     * console still reports on the very condition that fragmented it. */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (largest > RPC_CAP_MIN && small > largest - RPC_CAP_MIN / 2) small = largest - RPC_CAP_MIN / 2;
     char* p = (char*)heap_caps_malloc(small, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     *got = p ? small : 0;
     return p;
@@ -2794,9 +2821,9 @@ void cliInit() {
    * chain is already that context. */
   cliBuiltinInit();
 
-  cliTaskHandle = spawnTask(cliTaskFn, "cli", 8192, nullptr, 1, 1);
+  cliTaskHandle = spawnTask(cliTaskFn, "cli", CONFIG_SPANGAP_STACK_CLI, nullptr, 1, 1);
   /* 4096 instead of 3072 — apps linking C++ exception support (e.g.
    * reticulous + microReticulum) pay ~600B of libstdc++ unwinder stack
    * per dispatch, which the 3072 budget didn't allow for. */
-  serialTaskHandle = spawnTask(serialTaskFn, "serial", 4096, nullptr, 1, 1);
+  serialTaskHandle = spawnTask(serialTaskFn, "serial", CONFIG_SPANGAP_STACK_SERIAL, nullptr, 1, 1);
 }

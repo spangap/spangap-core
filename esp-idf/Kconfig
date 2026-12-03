@@ -65,15 +65,18 @@ config SPANGAP_SDCARD
 choice SPANGAP_SDCARD_BUS
     prompt "SD card bus"
     depends on SPANGAP_SDCARD
-    default SPANGAP_SDCARD_BUS_SDMMC
+    default SPANGAP_SDCARD_BUS_SDMMC if SOC_SDMMC_HOST_SUPPORTED
+    default SPANGAP_SDCARD_BUS_SPI
     help
-        SDMMC uses the ESP32-S3's dedicated SDIO peripheral (faster,
-        dedicated pins). SPI uses the shared SPI bus via spi_helper —
-        right choice for boards like T-Deck Plus where the SD slot
-        shares SCK/MOSI/MISO with display + LoRa.
+        SDMMC uses the chip's dedicated SD host peripheral (faster,
+        dedicated pins), on chips that have one. SPI uses the shared SPI
+        bus via spi_helper — right choice for boards like T-Deck Plus where
+        the SD slot shares SCK/MOSI/MISO with display + LoRa, and the only
+        choice on a chip without an SD host.
 
     config SPANGAP_SDCARD_BUS_SDMMC
         bool "SDMMC (dedicated SDIO peripheral)"
+        depends on SOC_SDMMC_HOST_SUPPORTED
     config SPANGAP_SDCARD_BUS_SPI
         bool "SPI (shared SPI bus via spi_helper)"
 endchoice
@@ -142,10 +145,12 @@ config SPANGAP_SDCARD_PIN_D3
 config SPANGAP_SDCARD_SPI_HOST
     int "SPI host (2 = SPI2/FSPI, 3 = SPI3/HSPI)"
     depends on SPANGAP_SDCARD_BUS_SPI
+    range 2 2 if SOC_SPI_PERIPH_NUM = 2
     range 2 3
     default 2
     help
-        Which SPI peripheral the SD card sits on. Must match the host
+        Which SPI peripheral the SD card sits on; SPI3 only on chips that
+        have one. Must match the host
         any other driver on the same bus (e.g. the LoRa transport in
         reticulous) initialises via spi_helper.
 
@@ -250,6 +255,7 @@ config SPANGAP_AUTH_OPEN
 config SPANGAP_USB_CDC
     bool "USB CDC console transport (TinyUSB) + second serial port"
     depends on ESP_CONSOLE_USB_SERIAL_JTAG
+    depends on SOC_USB_OTG_SUPPORTED
     default n
     select TINYUSB_CDC_ENABLED
     help
@@ -289,6 +295,198 @@ config SPANGAP_MAX_FIRMWARE_KB
         devices factory-reset on the next boot (the moved partition fails to mount
         and reformats), so warn users before bumping it.
 
+# ── Memory profile ────────────────────────────────────────────────────────
+# Buffer, table and stack sizes across the platform's straddles default from
+# SPANGAP_MEM_LEAN: the values a chip with PSRAM has always used when it is off,
+# smaller ones when it is on. The host target keeps the PSRAM values — it has
+# memory to spare and stands in for a PSRAM board.
+
+config SPANGAP_MEM_LEAN
+    bool
+    default y if !SPIRAM && !IDF_TARGET_LINUX
+    help
+        Set (not user-visible) on a chip without PSRAM. Every platform
+        allocation then comes out of internal SRAM, so the size defaults
+        below drop to what one browser session needs.
+
+config SPANGAP_STORAGE_GZIP
+    bool "Gzip storage files and state backups"
+    default n if SPANGAP_MEM_LEAN
+    default y
+    help
+        Storage JSON files are written as <name>.gz, structured-db stores as
+        <name>.db.gz, and the safe-mode backup is a .tgz. Off: plain <name>,
+        <name>.db and a .tar. Reads accept both forms either way; every write
+        removes the form it did not write, so a read takes whichever exists.
+
+        The deflate state is ~160 KB per compression, which a chip without
+        PSRAM cannot allocate. Inflate (~11 KB) is used regardless.
+
+config SPANGAP_STORAGE_MAX_SUBS
+    int "Storage change-subscription table size"
+    range 32 1024
+    default 128 if SPANGAP_MEM_LEAN
+    default 256
+    help
+        Change subscriptions held at once, every task together. A full mesh,
+        IP and LCD image registers ~135 before the settings UI binds a row;
+        each settings widget on screen adds one. Each row is ~36 bytes of
+        static RAM. A subscription past the table is refused with a warning.
+
+config SPANGAP_SDB_COMPACT_SCRATCH
+    int "Structured-db compaction scratch (bytes)"
+    range 512 65536
+    default 1024 if SPANGAP_MEM_LEAN
+    default 8192
+    help
+        Static buffer live records are batched through while a store compacts
+        in place. Larger means fewer, bigger copies; any size works, since a
+        record that does not fit moves on its own.
+
+config SPANGAP_ITS_MAX_TASKS
+    int "ITS task table size"
+    range 16 128
+    default 32 if SPANGAP_MEM_LEAN
+    default 48
+    help
+        Tasks that may register with ITS over the life of a boot. Slots are
+        append-only: a transient task that touches ITS keeps its slot after
+        it dies. Each slot is ~480 bytes.
+
+config SPANGAP_ITS_MAX_CONNS
+    int "ITS connection table size"
+    range 16 256
+    default 64 if SPANGAP_MEM_LEAN
+    default 128
+    help
+        Concurrent ITS connections. The packet-link table is sized at two
+        directions per connection.
+
+config SPANGAP_ITS_MAX_POOL
+    int "ITS stream-buffer pool size"
+    range 16 256
+    default 64 if SPANGAP_MEM_LEAN
+    default 128
+    help
+        Retained stream buffers, reused across same-size connections.
+
+config SPANGAP_FS_READ_BUF
+    int "Streaming file-read buffer (bytes)"
+    range 4096 1048576
+    default 8192 if SPANGAP_MEM_LEAN
+    default 524288
+    help
+        Ceiling on the buffer a streaming file read may ask for (its
+        server-to-client ITS stream).
+
+config SPANGAP_FS_STREAM_BUF
+    int "Streaming file-write buffer (bytes)"
+    range 2048 65536
+    default 4096 if SPANGAP_MEM_LEAN
+    default 16384
+    help
+        Ceiling on the buffer a streaming file write may ask for. The log
+        file stream asks for exactly this.
+
+config SPANGAP_FS_LIST_MAX
+    int "Directory listing size (entries)"
+    range 32 4096
+    default 128 if SPANGAP_MEM_LEAN
+    default 1024
+    help
+        Most entries one directory listing holds: the CLI's ls and web's
+        directory index and WebDAV PROPFIND. Each entry costs ~200 bytes for
+        the duration of the listing; a longer directory is cut off.
+
+config SPANGAP_LOG_RING
+    int "Log input ring (bytes, power of two)"
+    range 1024 65536
+    default 4096 if SPANGAP_MEM_LEAN
+    default 8192
+    help
+        Static ring every log line passes through on its way to the log task.
+        Must be a power of two: head and tail are free-running counters.
+
+config SPANGAP_CLI_MAX_CLIENTS
+    int "Concurrent CLI sessions"
+    range 2 16
+    default 3 if SPANGAP_MEM_LEAN
+    default 10
+    help
+        Serial console, browser terminal and TCP sessions together.
+
+config SPANGAP_TLS_BUF_POOL
+    int "TLS/DTLS input-record buffers reserved at boot"
+    range 0 8
+    default 1 if SPANGAP_MEM_LEAN
+    default 0
+    help
+        Contiguous blocks of MBEDTLS_SSL_IN_CONTENT_LEN plus record overhead,
+        reserved before the heap fragments and handed to mbedTLS as session
+        input buffers. While none is free, TLS listeners stop accepting and
+        new connections wait in the listen backlog. A session past the pool
+        takes its buffer from the heap. 0: no pool.
+
+menu "Task stacks (bytes)"
+
+config SPANGAP_STACK_LOG
+    int "log"
+    default 4096 if SPANGAP_MEM_LEAN
+    default 6144
+
+config SPANGAP_STACK_CPUSTAT
+    int "cpustat"
+    default 6144
+
+config SPANGAP_STACK_STORAGE
+    int "storage"
+    default 4096 if SPANGAP_MEM_LEAN
+    default 8192
+
+config SPANGAP_STACK_STORAGE_SAVE
+    int "storage_save"
+    default 4096 if SPANGAP_MEM_LEAN
+    default 8192
+
+config SPANGAP_STACK_STORAGE_NTFY
+    int "storage_ntfy"
+    default 2560 if SPANGAP_MEM_LEAN
+    default 8192
+
+config SPANGAP_STACK_STORAGE_DUMP
+    int "storage_dump"
+    default 8192 if SPANGAP_MEM_LEAN
+    default 16384
+    help
+        One-shot worker that clones and serializes the config tree for a
+        browser that has just connected; its depth follows the tree's.
+
+config SPANGAP_STACK_FS
+    int "fs"
+    default 4096 if SPANGAP_MEM_LEAN
+    default 5120
+
+config SPANGAP_STACK_FS_STRM
+    int "fs_strm"
+    default 3072 if SPANGAP_MEM_LEAN
+    default 5120
+
+config SPANGAP_STACK_CLI
+    int "cli"
+    default 7168 if SPANGAP_MEM_LEAN
+    default 8192
+
+config SPANGAP_STACK_SERIAL
+    int "serial"
+    default 4096
+
+config SPANGAP_STACK_CRON
+    int "cron"
+    default 3072 if SPANGAP_MEM_LEAN
+    default 4096
+
+endmenu
+
 config SPANGAP_ITS_INBOX_DEPTH
     int "ITS mailbox depth (messages)"
     range 8 1024
@@ -296,8 +494,8 @@ config SPANGAP_ITS_INBOX_DEPTH
     help
         Default depth, in messages, of each ITS task's mailbox (the per-task
         FreeRTOS queue carrying connect/disconnect/aux/forward signaling).
-        Slots are now single pointers (~4 B each) to heap-allocated messages,
-        so depth is nearly free — the default rises from the old 8. Per-task
+        Slots are single pointers (~4 B each) to heap-allocated messages,
+        so depth is nearly free. Per-task
         overrides pass a non-zero inboxDepth to itsServerInit/itsClientInit.
 
 config SPANGAP_ITS_INBOX_MSG_MAX
@@ -327,6 +525,7 @@ config SPANGAP_ITS_PKT_DEPTH
 config SPANGAP_ITS_MSG_MAX
     int "ITS packet-link per-message size guard (bytes)"
     range 256 262144
+    default 8192 if SPANGAP_MEM_LEAN
     default 65536
     help
         Default largest single message a packet link accepts — the size guard,
@@ -367,13 +566,14 @@ config SPANGAP_STORAGE_NOTIFY_INBOX
     default 256
     help
         Depth of the storage task's inbox (a PSRAM-backed ITS queue carrying op
-        messages and change self-sends). Slots are now single pointers (~4 B),
+        messages and change self-sends). Slots are single pointers (~4 B),
         so depth is cheap. A ~1 Hz stats publish from many producers lands a
         burst of writes; this sizes the actor's op backlog.
 
 config SPANGAP_STORAGE_OP_MSG_MAX
     int "Storage op message size guard (bytes)"
-    range 65536 524288
+    range 16384 524288
+    default 16384 if SPANGAP_MEM_LEAN
     default 196608
     help
         Per-message payload guard on the storage task's inbox: the largest
@@ -381,9 +581,32 @@ config SPANGAP_STORAGE_OP_MSG_MAX
         storageSetTree/storageCopy subtree serialized as one message). Owned
         ops hand over a heap pointer, so a large guard costs nothing when
         idle — it only bounds what producers may send. Must comfortably
-        exceed the largest single value any producer publishes; today that
-        is a Nomad page body (NOMAD_MAX_PAGE_PUBLISH, 128 KB) plus op
+        exceed the largest single value any producer publishes; with Nomad
+        that is a page body (NOMAD_MAX_PAGE_PUBLISH, 128 KB) plus op
         overhead.
+
+config SPANGAP_STORAGE_DC_MSG_MAX
+    int "Storage DataChannel message size guard (bytes)"
+    range 16384 262144
+    default 16384 if SPANGAP_MEM_LEAN
+    default 262144
+    help
+        Largest single message on the storage task's browser link, either
+        way. The webrtc router's receive buffer is sized from it, and it
+        should equal the SDP a=max-message-size spangap-web advertises
+        (SPANGAP_SCTP_MAX_MESSAGE). Must exceed the dump chunk (14000 B).
+
+config SPANGAP_STORAGE_DC_TO_WINDOW
+    int "Storage DataChannel browser-to-device window (bytes)"
+    range 16384 262144
+    default 16384 if SPANGAP_MEM_LEAN
+    default 65536
+
+config SPANGAP_STORAGE_DC_FROM_WINDOW
+    int "Storage DataChannel device-to-browser window (bytes)"
+    range 16384 1048576
+    default 16384 if SPANGAP_MEM_LEAN
+    default 262144
 
 config SPANGAP_HEAP_INTEGRITY_POLL
     bool "Periodically check internal-heap integrity (debug)"

@@ -1,17 +1,19 @@
 /**
- * targz — streaming ustar-inside-gzip, in both directions. See targz.h for the
- * contract; this file is the mechanism.
+ * targz — streaming ustar, inside gzip or bare, in both directions. See
+ * targz.h for the contract; this file is the mechanism.
  *
  * WRITER. tdefl is driven with an explicit output buffer and `tdefl_compress`,
  * never its put_buf callback — see deflateRun(). The tar bytes we feed it are
  * the only thing we track (CRC32 and length, for the gzip footer). Entries are
- * emitted as they are added; nothing is held.
+ * emitted as they are added; nothing is held. A plain tar skips the compressor
+ * and goes to the sink through the same output buffer.
  *
  * READER. tinfl inflates into a 32 KB WRAPPING window. The window is not the
  * output: it is the LZ77 back-reference history, which has to be resident
  * because the real output (files on a filesystem) is not. Each freshly-inflated
  * run is handed straight to the tar parser, which is itself a byte-at-a-time
- * state machine over 512-byte blocks, so a run may straddle any boundary.
+ * state machine over 512-byte blocks, so a run may straddle any boundary. A
+ * plain tar (first byte not gzip's) goes to the tar parser as it arrives.
  *
  * The reader withholds the last 8 bytes of the stream from tinfl and finishes
  * with one flag-cleared pass — the two things that make a complete archive
@@ -177,8 +179,10 @@ constexpr size_t DEFLATE_OUT = 8192;
 struct targz_writer_t {
     targz_sink_fn     sink;
     void*             ctx;
-    tdefl_compressor* comp;
-    uint8_t*          out;        /* DEFLATE_OUT staging for tdefl_compress */
+    tdefl_compressor* comp;       /* nullptr: plain tar, bytes go straight out */
+    uint8_t*          out;        /* DEFLATE_OUT staging for tdefl_compress, or
+                                   * for the sink when the tar is plain */
+    size_t            outLen;     /* plain tar: bytes staged in `out` */
     uint32_t          crc;        /* over the tar bytes, for the gzip footer */
     uint64_t          rawLen;     /* likewise, for ISIZE */
     uint32_t          pending;    /* body bytes still owed for the open entry */
@@ -226,11 +230,30 @@ bool deflateRun(targz_writer_t* w, const void* data, size_t len,
     }
 }
 
-/** Feed `len` tar bytes into deflate, keeping the footer's running CRC/length
- *  in step. This is the single place raw archive bytes enter the compressor. */
+/** Plain tar: hand the staged bytes to the sink. */
+bool flushPlain(targz_writer_t* w) {
+    if (w->outLen && !w->sink(w->ctx, w->out, w->outLen)) { w->ok = false; return false; }
+    w->outLen = 0;
+    return true;
+}
+
+/** Feed `len` tar bytes into deflate (or, for a plain tar, the staging buffer),
+ *  keeping the footer's running CRC/length in step. This is the single place
+ *  raw archive bytes enter the compressor. */
 bool writeRaw(targz_writer_t* w, const void* data, size_t len) {
     if (!w->ok) return false;
     if (len == 0) return true;
+    if (!w->comp) {   /* plain tar: stage in `out`, hand the sink full runs */
+        const uint8_t* p = (const uint8_t*)data;
+        while (len) {
+            size_t n = DEFLATE_OUT - w->outLen;
+            if (n > len) n = len;
+            memcpy(w->out + w->outLen, p, n);
+            w->outLen += n; p += n; len -= n;
+            if (w->outLen == DEFLATE_OUT && !flushPlain(w)) return false;
+        }
+        return true;
+    }
     w->crc = (uint32_t)mz_crc32(w->crc, (const uint8_t*)data, len);
     w->rawLen += len;
     return deflateRun(w, data, len, TDEFL_NO_FLUSH);
@@ -265,7 +288,7 @@ bool finishEntry(targz_writer_t* w) {
 
 }  // namespace
 
-targz_writer_t* targzWriterOpen(targz_sink_fn sink, void* ctx) {
+targz_writer_t* targzWriterOpen(targz_sink_fn sink, void* ctx, bool compress) {
     if (!sink) return nullptr;
     auto* w = (targz_writer_t*)gp_alloc(sizeof(targz_writer_t));
     if (!w) return nullptr;
@@ -273,8 +296,12 @@ targz_writer_t* targzWriterOpen(targz_sink_fn sink, void* ctx) {
     w->sink = sink;
     w->ctx  = ctx;
     w->ok   = true;
-    w->comp = (tdefl_compressor*)gp_alloc(sizeof(tdefl_compressor));
     w->out  = (uint8_t*)gp_alloc(DEFLATE_OUT);
+    if (!compress) {   /* plain tar: no compressor, no gzip framing */
+        if (!w->out) { free(w); return nullptr; }
+        return w;
+    }
+    w->comp = (tdefl_compressor*)gp_alloc(sizeof(tdefl_compressor));
     if (!w->comp || !w->out) { free(w->comp); free(w->out); free(w); return nullptr; }
     /* The gzip header rides the sink directly — it is framing, not deflate
      * input, so it must not reach the compressor or the CRC. */
@@ -338,8 +365,9 @@ bool targzWriterClose(targz_writer_t* w) {
     /* Two zero blocks end a tar. */
     if (ok) ok = finishEntry(w) && writeZeros(w, 2 * TAR_BLOCK);
     /* Drain deflate: FINISH keeps producing until it reports DONE. */
-    if (ok) ok = deflateRun(w, nullptr, 0, TDEFL_FINISH);
-    if (ok) {
+    if (ok && w->comp) ok = deflateRun(w, nullptr, 0, TDEFL_FINISH);
+    if (ok && !w->comp) ok = flushPlain(w);
+    if (ok && w->comp) {
         uint8_t foot[GZ_FOOT_LEN];
         uint32_t isize = (uint32_t)w->rawLen;   /* gzip's ISIZE is mod 2^32 */
         memcpy(foot,     &w->crc, 4);           /* LE target, direct copy */
@@ -365,6 +393,7 @@ enum gz_stage_t {
     GZ_EXTRA_LEN, GZ_EXTRA, GZ_FNAME, GZ_FCOMMENT, GZ_FHCRC,
     GZ_DEFLATE,
     GZ_FOOTER,     /* the deflate stream has ended; the footer is in `hold` */
+    GZ_NONE,       /* a plain tar: the input IS the tar stream */
 };
 
 enum tar_stage_t { TAR_HDR, TAR_DATA, TAR_PAD, TAR_END };
@@ -423,6 +452,12 @@ const char* targzErrStr(targz_err_t e) {
         case TARGZ_ERR_MEM:       return "out of memory";
     }
     return "unknown error";
+}
+
+bool targzIsTarHeader(const void* block) {
+    const ustar_t& h = *(const ustar_t*)block;
+    uint64_t want = octalValue(h.chksum, sizeof(h.chksum));
+    return want != 0 && want == headerChecksum(h);
 }
 
 namespace {
@@ -616,14 +651,7 @@ targz_reader_t* targzReaderOpen(const targz_reader_cb_t* cb, void* ctx) {
     r->gz  = GZ_FIXED;
     r->tar = TAR_HDR;
     r->err = TARGZ_OK;
-    r->inf  = (tinfl_decompressor*)gp_alloc(sizeof(tinfl_decompressor));
-    r->dict = (uint8_t*)gp_alloc(DICT_SIZE);
-    if (!r->inf || !r->dict) {
-        free(r->inf); free(r->dict); free(r);
-        return nullptr;
-    }
-    tinfl_init(r->inf);
-    return r;
+    return r;   /* inflate state comes with the first byte, if it is gzip's */
 }
 
 namespace {
@@ -675,6 +703,25 @@ targz_err_t targzReaderFeed(targz_reader_t* r, const void* data, size_t len) {
 
     const uint8_t* p = (const uint8_t*)data;
     size_t avail = len;
+
+    /* The first byte decides the format: gzip's magic starts with 0x1f, which
+     * no tar header does (its first byte is the first of a name, or the NUL of
+     * an end-of-archive block). */
+    if (r->gz == GZ_FIXED && r->gzHave == 0 && avail) {
+        if (p[0] != 0x1f) {
+            r->gz = GZ_NONE;
+        } else if (!r->inf) {
+            r->inf  = (tinfl_decompressor*)gp_alloc(sizeof(tinfl_decompressor));
+            r->dict = (uint8_t*)gp_alloc(DICT_SIZE);
+            if (!r->inf || !r->dict) { r->err = TARGZ_ERR_MEM; return r->err; }
+            tinfl_init(r->inf);
+        }
+    }
+    if (r->gz == GZ_NONE) {
+        r->rawLen += avail;
+        r->err = tarConsume(r, p, avail);
+        return r->err;
+    }
 
     if (r->gz != GZ_DEFLATE && r->gz != GZ_FOOTER) {
         size_t used = gzHeader(r, p, avail);
@@ -740,7 +787,12 @@ targz_err_t targzReaderFinish(targz_reader_t* r, uint32_t* entries,
 
     targz_err_t e = r->err;
 
-    if (e == TARGZ_OK) {
+    if (e == TARGZ_OK && r->gz == GZ_NONE) {
+        /* No footer to check, so the end-of-archive blocks are required: they
+         * are what tells a whole plain tar from one cut on an entry boundary. */
+        if (r->tar != TAR_END)
+            e = TARGZ_ERR_TRUNCATED;
+    } else if (e == TARGZ_OK) {
         if (r->gz == GZ_DEFLATE) {
             e = TARGZ_ERR_TRUNCATED;          /* the deflate stream never ended */
         } else if (r->holdLen < GZ_FOOT_LEN) {

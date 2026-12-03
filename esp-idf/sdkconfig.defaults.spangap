@@ -46,54 +46,10 @@ CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 # it per-board. The SD-bounce 0x101 it would have papered over is fixed at the
 # source instead (SD-on-SPI skips the bounce — see spangap-core CMakeLists).
 
-# PSRAM — present on every target.
-# Mode (octal vs quad) is board hardware, so each board sets it in its own
-# sdkconfig.defaults (T-Deck S3R8 = octal, Heltec V4 S3R2 = quad) — NOT here.
-# 80 MHz is a sane default both current boards use; a board may override.
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_SPEED_80M=y
-# Malloc placement: 0 = every untagged allocation goes to PSRAM. Internal DRAM
-# is the scarce resource here (~73 KB free, and WiFi's static RX wants ~25 KB of
-# DMA-capable internal RAM), so we keep the default at PSRAM and pin ONLY the few
-# things that MUST be internal — ISR/critical-section control structures (driver
-# ring buffers, queues) — with explicit MALLOC_CAP_INTERNAL at their call sites
-# (ITS inbox/streams, USB-JTAG ring). Tested the inverse (=16384, internal-pref):
-# it pulled ~28 KB into DRAM — almost all of it PSRAM-safe UI/buffer data (LVGL,
-# CLI) — and dropped DMA-lowest to 19 KB *with WiFi off*, which won't survive WiFi
-# on. So: PSRAM-default + surgical internal pins, not internal-default.
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
-# Allow individual .bss symbols to be placed in PSRAM via EXT_RAM_BSS_ATTR
-# (exposed as PSRAM_BSS in mem.h). Heap wrappers (operator new / gp_alloc) can
-# only route dynamic allocations off internal DRAM; large static arrays are .bss
-# and stay internal unless tagged. Opt-in per symbol, so enabling this alone
-# moves nothing — only PSRAM_BSS-annotated data, which must never be touched
-# from an ISR/spinlock/cache-disabled path.
-CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
-# Reserve internal DRAM for DMA-capable allocations. Consumers that can ONLY
-# live in internal DMA RAM and all peak together at boot: WiFi static RX
-# (16 × ~1.6 KB), mbedTLS/lwIP, and — the one that bites — IDF's spi_master
-# bounce for SD-on-SPI *reads*. Every single-sector SDSPI read transfers
-# 512 B + 2 CRC = 514 B, which is not 4-byte aligned, so spi_master allocates a
-# fresh ~516 B internal-DMA temp buffer per read (esp_driver_spi
-# setup_dma_priv_buffer). At the boot peak (WiFi scan + LCD + LoRa + LXMF
-# opening an SD file) the 48 KB reserve was occasionally exhausted, that tiny
-# alloc returned NULL, and IDF's cleanup path NULL-derefs (memcpy from a
-# never-assigned buffer_to_rcv) → boot-loop. It was a race: most boots lost,
-# one eventually won, so the reserve has to cover the whole peak with margin.
-# (This is a *read*-path sibling of the SD-write 0x101 fix; writes were staged
-# aligned, reads go through IDF's own block_buf and can't be pre-aligned here.)
-# 96 KB is what that peak costs today, and it is the IMAGE's peak, not any one
-# feature's: a full build (WiFi + LCD + LoRa + SD + the Reticulum stack) does not
-# boot reliably at 64 KB, independently of what the console transport is doing.
-# It was first raised to 96 KB alongside the TinyUSB device stack and read as
-# that stack's cost; dropping back to 64 KB with TinyUSB unlinked reproduced the
-# boot stall, so the stack was the straw, not the load.
-#
-# The number tracks the image: every internal-only consumer added to it spends
-# from here — including the .bss of a stack linked in whether or not it is used,
-# which is what CONFIG_SPANGAP_USB_CDC adds. If the boot-peak alloc failure
-# reappears, the consumer list grew, not the race, and this is the dial.
-CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=98304
+# PSRAM, and everything that assumes two cores or the USB On-The-Go controller,
+# is per target: sdkconfig.defaults.spangap.<target>. A chip without PSRAM gets
+# the platform's lean memory profile from the `default … if SPIRAM` values in the
+# straddles' Kconfig.
 
 # Per-task heap ownership tracking (for heapDump on malloc failures)
 CONFIG_HEAP_TASK_TRACKING=y
@@ -114,11 +70,6 @@ CONFIG_HEAP_TASK_TRACKING=y
 #   CONFIG_SPANGAP_HEAP_INTEGRITY_POLL=y
 #   CONFIG_HEAP_POISONING_COMPREHENSIVE=y
 #   CONFIG_FREERTOS_CHECK_STACKOVERFLOW_PTRVAL=y
-
-# IPC task stack — IDF default 1280 B is enough for the bare IPC service but not
-# for cross-core init callbacks: the LittleFS init path that runs on ipc0 during
-# spangap_init has been seen to overflow 1280 B. 4 KiB gives comfortable room.
-CONFIG_ESP_IPC_TASK_STACK_SIZE=4096
 
 # Idle task stack — SMP idle runs deferred-free hooks that can overflow the
 # 1536 B default.
@@ -204,10 +155,6 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 
-# Task watchdog — don't monitor IDLE1 (core 1 hosts heavy workers in spangap
-# and most consumers).
-CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
-
 # Bootloader (RTC) watchdog — recover from a boot stall anywhere in init. Before
 # the scheduler exists the task/int WDTs aren't running, so the RTC_WDT (a
 # hardware timer in the RTC domain that fires regardless of CPU state) is the
@@ -240,13 +187,6 @@ CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 # bus the moment it resets, and with no delay the backtrace is still in the TX
 # FIFO when the host loses the port — a crash then reads as a silent reboot.
 CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=5
-
-# Port count for the TinyUSB composite device CONFIG_SPANGAP_USB_CDC builds.
-# Inert without it: TINYUSB_CDC_COUNT depends on TINYUSB_CDC_ENABLED, which that
-# symbol selects. Two CDC-ACM ports is the hardware ceiling — each claims an
-# interrupt IN endpoint plus a bulk IN/OUT pair, and the OTG core has five IN
-# endpoints past EP0.
-CONFIG_TINYUSB_CDC_COUNT=2
 
 # Headroom above the number of filesystems actually mounted at once (default 8,
 # which a running device with CONFIG_SPANGAP_USB_CDC fills exactly: console,
@@ -296,11 +236,7 @@ CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
 CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=8192
 
-# mDNS — task stack in PSRAM (allocations stay in DRAM for speed)
-CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
-
-# Flash — QIO mode (ESP32-S3). Size is board hardware: each board sets its own
-# CONFIG_ESPTOOLPY_FLASHSIZE_* (both current boards are 16 MB), so no size here.
+# Flash — QIO mode. Size is the 4 MB floor set above.
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
 # NOTE: LVGL / LCD-font defaults (CONFIG_LV_*, CONFIG_LCD_FONT_MIN_VECTOR_PX)

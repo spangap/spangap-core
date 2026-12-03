@@ -201,7 +201,8 @@ message carries at most 512 B of the value — see §4), `STORAGE_MAX_SUBS = 256
 UI binds a row, and one row is ~32 B),
 `STORAGE_MAX_ACCUM = 24` (per-task bracket accumulators), `DC_DUMP_MAX = 14000`
 (browser dump chunk body budget), `DC_DUMP_DEPTH = 32`. The browser DataChannel
-port opens with toCap 64 KB / fromCap 256 KB / maxMsg 256 KB.
+port opens with toCap 64 KB / fromCap 256 KB / maxMsg 256 KB (16 KB each without
+PSRAM: `CONFIG_SPANGAP_STORAGE_DC_*`).
 
 **Browser-dump synthesis**: `dcBuildDump` clones `cfgRoot`, **detaches and
 deletes `secrets`**, then **synthesizes `fw.*`** (`fw.stub`/`fw.name`/`fw.banner`)

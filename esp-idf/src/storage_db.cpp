@@ -370,9 +370,10 @@ static std::string buildRecord(const sdb_store* s, const uint8_t* hdrCopy,
 
 /* Scratch buffer for in-place compaction — batches live records so we flush a
  * few large copies instead of thousands of per-record moves. Static (store
- * mutations are serialized under the storage lock, single-threaded), and
- * PSRAM-resident, so the OOM reclaim path needs no heap and no scarce DRAM. */
-static constexpr size_t SDB_COMPACT_SCRATCH = 8192;
+ * mutations are serialized under the storage lock, single-threaded), so the OOM
+ * reclaim path needs no heap; PSRAM-resident where there is PSRAM, and small
+ * where there is not. */
+static constexpr size_t SDB_COMPACT_SCRATCH = CONFIG_SPANGAP_SDB_COMPACT_SCRATCH;
 static uint8_t PSRAM_BSS sdbScratch[SDB_COMPACT_SCRATCH];
 
 /* Repoint the live index entry for the record whose image starts at `recPtr` to
@@ -549,19 +550,49 @@ void sdbInitEmpty(sdb_store* s) {
   s->dirty = false;
 }
 
-/* Read up to `cap` decompressed bytes of a file's prefix into `out`. Returns the
- * byte count (0 on missing/unreadable/corrupt). The bounded inflate keeps a
+/* ---- the two on-disk forms (storage_db.h) ---- */
+
+static bool endsWithGz(const std::string& p) {
+  return p.size() >= 3 && p.compare(p.size() - 3, 3, ".gz") == 0;
+}
+std::string sdbGzPath(const std::string& p)    { return endsWithGz(p) ? p : p + ".gz"; }
+std::string sdbPlainPath(const std::string& p) { return endsWithGz(p) ? p.substr(0, p.size() - 3) : p; }
+
+static inline bool isGzip(const uint8_t* p, size_t n) {
+  return n >= 2 && p[0] == 0x1f && p[1] == 0x8b;
+}
+
+/* The form of a store's file that is on disk — gzip first, as a write in the
+ * plain form removes it — with its size; empty when neither is. */
+static std::string sdbExistingPath(const std::string& p, off_t* size) {
+  struct stat st;
+  std::string gz = sdbGzPath(p);
+  if (fs_stat(gz.c_str(), &st) == 0 && st.st_size > 0) { *size = st.st_size; return gz; }
+  std::string plain = sdbPlainPath(p);
+  if (fs_stat(plain.c_str(), &st) == 0 && st.st_size > 0) { *size = st.st_size; return plain; }
+  return std::string();
+}
+
+/* Read up to `cap` bytes of a store file's decoded prefix into `out`. Returns
+ * the byte count (0 on missing/unreadable/corrupt). The bounded inflate keeps a
  * per-boot sweep cheap — no whole-file decompress just to read a header. */
 static size_t peekPrefix(const char* path, uint8_t* out, size_t cap) {
-  struct stat st;
-  if (fs_stat(path, &st) != 0 || st.st_size <= 0) return 0;
-  int f = fs_open(path, "rb");
+  off_t size = 0;
+  std::string file = sdbExistingPath(path, &size);
+  if (file.empty()) return 0;
+  int f = fs_open(file.c_str(), "rb");
   if (f < 0) return 0;
-  uint8_t* raw = (uint8_t*)gp_alloc(st.st_size);
+  uint8_t* raw = (uint8_t*)gp_alloc(size);
   if (!raw) { fs_close(f); return 0; }
-  size_t got = fs_read(raw, 1, st.st_size, f);
+  size_t got = fs_read(raw, 1, size, f);
   fs_close(f);
-  size_t n = gzInflatePrefix(raw, got, out, cap);
+  size_t n;
+  if (isGzip(raw, got)) {
+    n = gzInflatePrefix(raw, got, out, cap);
+  } else {
+    n = got < cap ? got : cap;
+    memcpy(out, raw, n);
+  }
   free(raw);
   return n;
 }
@@ -646,19 +677,25 @@ bool sdbLoad(sdb_store* s) {
   if (s->loaded) return true;
   if (s->path.empty()) { sdbInitEmpty(s); return true; }
 
-  std::string gzPath = s->path;   /* path already names the .db.gz file */
-  struct stat st;
-  if (fs_stat(gzPath.c_str(), &st) != 0 || st.st_size <= 0) { sdbInitEmpty(s); return true; }
+  off_t size = 0;
+  std::string gzPath = sdbExistingPath(s->path, &size);   /* whichever form is on disk */
+  if (gzPath.empty()) { sdbInitEmpty(s); return true; }
   int f = fs_open(gzPath.c_str(), "rb");
   if (f < 0) { sdbInitEmpty(s); return true; }
-  uint8_t* raw = (uint8_t*)gp_alloc(st.st_size);
+  uint8_t* raw = (uint8_t*)gp_alloc(size);
   if (!raw) { fs_close(f); sdbInitEmpty(s); return false; }
-  size_t got = fs_read(raw, 1, st.st_size, f);
+  size_t got = fs_read(raw, 1, size, f);
   fs_close(f);
 
   size_t inflated = 0;
-  uint8_t* blk = gzInflateBin(raw, got, &inflated);
-  free(raw);
+  uint8_t* blk;
+  if (isGzip(raw, got)) {
+    blk = gzInflateBin(raw, got, &inflated);
+    free(raw);
+  } else {                     /* the plain form: the file is the block */
+    blk = raw;
+    inflated = got;
+  }
   if (!blk) { warn("storage_db: corrupt %s, starting empty\n", gzPath.c_str()); sdbInitEmpty(s); return false; }
 
   if (inflated < SDB_FILE_HDR || memcmp(blk, SDB_MAGIC, 4) != 0) {
@@ -753,8 +790,8 @@ bool sdbLoad(sdb_store* s) {
 
 bool sdbUpgradeFileIfStale(const char* path, const sdb_schema* cur) {
   if (!path || !cur) return false;
-  struct stat st;
-  if (fs_stat(path, &st) != 0 || st.st_size <= 0) return false;   /* nothing to upgrade */
+  off_t size = 0;
+  if (sdbExistingPath(path, &size).empty()) return false;          /* nothing to upgrade */
   if (sdbFileMatchesSchema(path, cur)) return false;              /* already current v2 */
   sdb_store s{};
   s.schema = cur; s.path = path;
@@ -782,12 +819,19 @@ bool sdbFlush(sdb_store* s) {
   size_t imgLen = 0;
   uint8_t* img = buildDiskImage(s, &imgLen);
   if (!img) { warn("storage_db: image %s failed\n", s->path.c_str()); return false; }
+#if CONFIG_SPANGAP_STORAGE_GZIP
+  const std::string target = sdbGzPath(s->path);
   size_t gzLen = 0;
   uint8_t* gz = gzDeflateBin(img, imgLen, &gzLen);
   free(img);
   if (!gz) { warn("storage_db: deflate %s failed\n", s->path.c_str()); return false; }
+#else
+  const std::string target = sdbPlainPath(s->path);
+  size_t gzLen = imgLen;
+  uint8_t* gz = img;
+#endif
 
-  std::string tmp = s->path + ".new";
+  std::string tmp = target + ".new";
   int f = fs_open(tmp.c_str(), "w");
   if (f < 0) { free(gz); return false; }
   bool ok = true;
@@ -799,7 +843,10 @@ bool sdbFlush(sdb_store* s) {
   fs_close(f);
   free(gz);
   if (!ok) { fs_remove(tmp.c_str()); return false; }
-  fs_rename(tmp.c_str(), s->path.c_str());
+  fs_rename(tmp.c_str(), target.c_str());
+#if !CONFIG_SPANGAP_STORAGE_GZIP
+  fs_remove(sdbGzPath(s->path).c_str());   /* a read prefers it: it must not linger */
+#endif
   s->dirty = false;
   return true;
 }

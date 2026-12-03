@@ -110,7 +110,8 @@ struct sdb_schema {
 
 struct sdb_store {
   const sdb_schema* schema = nullptr;
-  std::string path;              /* on-disk .db.gz path; empty => RAM-only (ephemeral) */
+  std::string path;              /* on-disk path (.db.gz; sdbPlainPath for the plain form);
+                                  * empty => RAM-only (ephemeral) */
   uint32_t    cap_records = 0;   /* 0 = unbounded; else DROP oldest past this (ephemeral cap) */
 
   uint8_t* block = nullptr;      /* gp_alloc arena: [file hdr][records...] */
@@ -227,3 +228,11 @@ uint8_t* sdbSnapshotRaw(sdb_store* s, size_t* outLen);
 /* The binary gz codec, exposed so the flush path can deflate a snapshot taken
  * under lock without re-entering the store. Caller frees with free(). */
 uint8_t* sdbGzDeflate(const void* in, size_t inLen, size_t* outLen);
+
+/* A store's file exists in two forms: gzip `<name>.db.gz` and plain `<name>.db`.
+ * A store path names either; these give each form of it. A build writes the gzip
+ * form under CONFIG_SPANGAP_STORAGE_GZIP and the plain one without, removing
+ * the gzip form when it writes plain; reads take the gzip form when both
+ * exist. */
+std::string sdbGzPath(const std::string& path);
+std::string sdbPlainPath(const std::string& path);
