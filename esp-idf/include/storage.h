@@ -244,7 +244,17 @@ cfg_type_t storageGetType(const char* key);
  *  Prefix should end with dot, e.g., "s.web.map." → checks .0, .1, ... */
 int    storageArrayCount(const char* prefix);
 
+/** Call cb for every leaf under prefix. cb runs under the storage lock, so it
+ *  may read storage but must not write it — no storageSet/Unset/DeleteTree, no
+ *  storageEnd: a write waits on the storage task, which needs this lock to
+ *  apply it, and every task touching storage stalls until the write times out.
+ *  Collect in cb, write after the walk returns. */
 void   storageForEach(const char* prefix, void (*cb)(const char* key, const char* val));
+/** storageForEach with cb called after the lock is released, over a copy of the
+ *  leaves taken under it: for a cb that writes storage, prints to the CLI, or
+ *  waits on another task. Costs the copy, so use storageForEach for a cb that
+ *  only reads. */
+void   storageForEachUnlocked(const char* prefix, void (*cb)(const char* key, const char* val));
 
 /* ---- read-through providers ----
  *

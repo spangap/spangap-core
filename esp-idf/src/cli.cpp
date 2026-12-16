@@ -1171,7 +1171,7 @@ static void cmdAlias(const char* a) {
   /* Bare `alias` → list all defined aliases. */
   if (!*a) {
     cliAliasListedAny = false;
-    storageForEach(CLI_ALIAS_PREFIX, cliAliasPrint);
+    storageForEachUnlocked(CLI_ALIAS_PREFIX, cliAliasPrint);
     if (!cliAliasListedAny) cliPrintf("(no aliases)\n");
     return;
   }

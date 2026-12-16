@@ -3153,6 +3153,22 @@ void storageForEach(const char* prefix, void (*cb)(const char* key, const char* 
   CFG_UNLOCK();
 }
 
+/* The walk collects into the calling task's own list; cb runs once the lock is
+ * released. */
+static thread_local std::vector<std::pair<std::string, std::string>>* s_unlockedRows = nullptr;
+
+void storageForEachUnlocked(const char* prefix, void (*cb)(const char* key, const char* val)) {
+  if (!cb) return;
+  std::vector<std::pair<std::string, std::string>> rows;
+  auto* outer = s_unlockedRows;
+  s_unlockedRows = &rows;
+  storageForEach(prefix, [](const char* key, const char* val) {
+    s_unlockedRows->emplace_back(key ? key : "", val ? val : "");
+  });
+  s_unlockedRows = outer;
+  for (auto& r : rows) cb(r.first.c_str(), r.second.c_str());
+}
+
 void storageList(cli_write_fn write) {
   std::string out;
   CFG_LOCK();
