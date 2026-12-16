@@ -75,11 +75,19 @@ static void cmdMountStatus(void) {
     cliPrintf("  active state store: %s\n", fsStateDir());
 }
 
+static void mountHelp(void) {
+    cliPrintf("usage: mount [sd]\n");
+    cliPrintf("  %-10s %s\n", "(none)", "status of /sdcard, /fixed, /state: fs, usage; active state store");
+    cliPrintf("  %-10s %s\n", "sd",     "mount an SD card inserted after boot, at /sdcard");
+    cliPrintf("  /fixed and /state are flash partitions mounted at boot; `format flash` wipes /state\n");
+}
+
 static void cmdMount(const char* a) {
-    if (cliWantsHelp(a)) {
-        cliPrintf("%-*s show filesystem mount status\n", CLI_HELP_COL, "mount");
+    if (strcmp(a, "help") == 0) {
+        cliPrintf("%-*s mount status; sd: mount a card inserted after boot\n", CLI_HELP_COL, "mount [sd]");
         return;
     }
+    if (cliWantsHelp(a)) { mountHelp(); return; }
     if (!*a) { cmdMountStatus(); return; }
     /* `mount sd` is its own registered command (longest-prefix match), so
      * anything reaching here is some other target. */
@@ -107,11 +115,8 @@ static void mountSdWorker(void* arg) {
 }
 
 static void cmdMountSd(const char* a) {
-    if (cliWantsHelp(a)) {
-        cliPrintf("%-*s mount an SD card inserted after boot, at /sdcard\n",
-                  CLI_HELP_COL, "mount sd");
-        return;
-    }
+    if (strcmp(a, "help") == 0) return;
+    if (cliWantsHelp(a)) { mountHelp(); return; }
     if (sdAvailable()) { cliPrintf("mount sd: already mounted at " FS_SDCARD "\n"); return; }
     cliPrintf("mounting SD card...\n");
     fflush(stdout);

@@ -599,28 +599,32 @@ static void switchConsole(bool wantCdc) {
   reportSwitchFailure();
 }
 
+/* `usb` (pm.cpp) carries the family's line in the `help` listing; these
+ * sub-commands are silent there and answer -h with their own usage. */
 static void cmdUsbCdc(const char* a) {
+  if (strcmp(a, "help") == 0) return;
   if (cliWantsHelp(a)) {
-    cliPrintf("%-*s console onto a %d-port TinyUSB device\n",
-              CLI_HELP_COL, "usb cdc", TINYUSB_CDC_ACM_MAX);
+    cliPrintf("usage: usb cdc\n");
+    cliPrintf("  move the console onto a %d-port TinyUSB CDC device (`usb jtag` reverts)\n",
+              TINYUSB_CDC_ACM_MAX);
     return;
   }
   switchConsole(true);
 }
 
 static void cmdUsbJtag(const char* a) {
+  if (strcmp(a, "help") == 0) return;
   if (cliWantsHelp(a)) {
-    cliPrintf("%-*s console back onto the USB-Serial-JTAG controller\n",
-              CLI_HELP_COL, "usb jtag");
+    cliPrintf("usage: usb jtag\n");
+    cliPrintf("  move the console back onto the USB-Serial-JTAG controller\n");
     return;
   }
   switchConsole(false);
 }
 
-/* Same verbs spelled the way the transports are usually written. Silent for
- * `help` so the listing carries one line per action, not two. */
-static void cmdUsbCdcAlias(const char* a)  { if (cliWantsHelp(a)) return; switchConsole(true); }
-static void cmdUsbJtagAlias(const char* a) { if (cliWantsHelp(a)) return; switchConsole(false); }
+/* Same verbs spelled the way the transports are usually written. */
+static void cmdUsbCdcAlias(const char* a)  { cmdUsbCdc(a); }
+static void cmdUsbJtagAlias(const char* a) { cmdUsbJtag(a); }
 
 /* `usb down` while the console is on CDC: hand the console back to the
  * USB-Serial-JTAG controller first. Tearing the composite device down is what
@@ -670,15 +674,23 @@ extern "C" const char* consoleLastSwitchError(void) { return ""; }
 #endif
 
 static void cmdUsbCdc(const char* a) {
-  if (cliWantsHelp(a)) { cliPrintf("%-*s console onto a TinyUSB CDC device\n", CLI_HELP_COL, "usb cdc"); return; }
+  if (strcmp(a, "help") == 0) return;
+  if (cliWantsHelp(a)) {
+    cliPrintf("usage: usb cdc\n  move the console onto a TinyUSB CDC device; n/a here (" CDC_UNAVAIL ")\n");
+    return;
+  }
   cliPrintf("usb cdc: n/a (" CDC_UNAVAIL ")\n");
 }
 static void cmdUsbJtag(const char* a) {
-  if (cliWantsHelp(a)) { cliPrintf("%-*s console onto the USB-Serial-JTAG controller\n", CLI_HELP_COL, "usb jtag"); return; }
+  if (strcmp(a, "help") == 0) return;
+  if (cliWantsHelp(a)) {
+    cliPrintf("usage: usb jtag\n  move the console onto the USB-Serial-JTAG controller; n/a here\n");
+    return;
+  }
   cliPrintf("usb jtag: n/a (" CDC_UNAVAIL ")\n");
 }
-static void cmdUsbCdcAlias(const char* a)  { if (!cliWantsHelp(a)) cmdUsbCdc(a); }
-static void cmdUsbJtagAlias(const char* a) { if (!cliWantsHelp(a)) cmdUsbJtag(a); }
+static void cmdUsbCdcAlias(const char* a)  { cmdUsbCdc(a); }
+static void cmdUsbJtagAlias(const char* a) { cmdUsbJtag(a); }
 
 /* No CDC transport, so the console is never on it — nothing to hand back. */
 extern "C" void consoleForceJtag(void) {}

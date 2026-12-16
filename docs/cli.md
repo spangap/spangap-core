@@ -37,8 +37,22 @@ s.net.hostname=lab1
   `mount sd` and `mount` are two separate commands and the more specific one
   wins.
 - **Help convention** (uniform across every command):
-  - `<cmd> help` → one short line (this is what bare `help` lists).
-  - `<cmd> -h` / `<cmd> --help` → fuller per-command help.
+  - `<cmd> help` → exactly one line, `cliPrintf("%-*s <description>\n",
+    CLI_HELP_COL, "<cmd> [...]")` (this is what bare `help` lists). The left
+    column is the command name, plus ` [...]` when it takes any arguments (a
+    short exact form such as `ping [ip] [count]` is fine), and fits in
+    `CLI_HELP_COL` (23) characters. The description is terse and
+    semicolon-separated — what bare `<cmd>` shows, then the main verbs, e.g.
+    `WiFi status; list/scan/up/down/add/join/delete` — and the whole line stays
+    within 80 columns.
+  - A family registered as several commands (`ble` + `ble scan` + …, `mount` +
+    `mount sd`) has one line in the listing: the root registration prints it,
+    and every sub-registration prints nothing for `help`. A family with no root
+    registration (`format flash` / `format sd`) has one member print the line.
+  - `<cmd> -h` / `<cmd> --help` → the full reference: a usage line, then every
+    verb, sub-command, flag and argument the command accepts — defaults, ranges,
+    units, notes — in indented, aligned columns. Sub-registrations answer `-h`
+    too, with the family's reference or their own detailed usage.
   - `<cmd>` with no args → status (there is no separate `status` verb).
   - `cliWantsHelp(args)` covers all three help spellings in one guard.
 - **Verb abbreviation** is `cliVerbIs(tok, full, minLen)`: a verb matches on any

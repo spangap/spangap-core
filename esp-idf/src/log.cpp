@@ -1366,14 +1366,18 @@ const char* cfd(int fd) {
 static bool isLogDateFile(const char* name);
 
 static void cmdLogfile(const char* a) {
-    if (strcmp(a, "help") == 0) { cliPrintf("%-*s log-file status/control\n", CLI_HELP_COL, "logfile [<level>] [on|off|<name>]"); return; }
+    if (strcmp(a, "help") == 0) { cliPrintf("%-*s log-file status; on/off/<name>, optional level\n", CLI_HELP_COL, "logfile [...]"); return; }
     if (cliWantsHelp(a)) {
-        cliPrintf("%-*s show current log-file status\n", CLI_HELP_COL, "logfile");
-        cliPrintf("%-*s enable, today's YYYYMMDD.log\n", CLI_HELP_COL, "logfile on");
-        cliPrintf("%-*s disable\n", CLI_HELP_COL, "logfile off");
-        cliPrintf("%-*s use given filename\n", CLI_HELP_COL, "logfile <name>");
-        cliPrintf("%-*s as above, with level (error/warn/info/debug/verbose)\n",
-                  CLI_HELP_COL, "logfile <level> <name|on|off>");
+        cliPrintf("usage: logfile [<level>] [on|off|<name>]\n");
+        cliPrintf("  %-9s %s\n", "(none)", "show log file and its level, or off");
+        cliPrintf("  %-9s %s\n", "on",     "log to <s.log.dir>/YYYYMMDD.log (today's date)");
+        cliPrintf("  %-9s %s\n", "off",    "stop logging to file");
+        cliPrintf("  %-9s %s\n", "<name>", "log to <s.log.dir>/<name> (a path's basename is used)");
+        cliPrintf("  %-9s %s\n", "boot",   "boot-time enable: today's file unless turned off;");
+        cliPrintf("  %-9s %s\n", "",       "a fixed <name> is kept");
+        cliPrintf("  %-9s %s\n", "<level>", "file level, before on/off/<name>: none error warn");
+        cliPrintf("  %-9s %s\n", "",       "info debug verbose, or n e w i d v (default verbose)");
+        cliPrintf("  s.log.dir defaults to /sdcard/log\n");
         return;
     }
 
@@ -1471,8 +1475,15 @@ static time_t logDateToTime(const char* name) {
 }
 
 static void cmdLogrotate(const char* a) {
-    if (cliWantsHelp(a)) {
+    if (strcmp(a, "help") == 0) {
         cliPrintf("%-*s rotate log, delete old files\n", CLI_HELP_COL, "logrotate [days]");
+        return;
+    }
+    if (cliWantsHelp(a)) {
+        cliPrintf("usage: logrotate [days]\n");
+        cliPrintf("  roll an active YYYYMMDD.log to today's file (an off log stays off;\n");
+        cliPrintf("  a fixed-name log is refused); with <days> > 0, also delete\n");
+        cliPrintf("  YYYYMMDD.log files in s.log.dir older than <days> days\n");
         return;
     }
 
@@ -1568,8 +1579,13 @@ void logRegisterCmds() {
     cliRegisterCmd("log", [](const char* a) {
         if (strcmp(a, "help") == 0) { cliPrintf("%-*s show/set log level\n", CLI_HELP_COL, "log [tag] [level]"); return; }
         if (cliWantsHelp(a)) {
-            cliPrintf("%-*s show/set log level\n", CLI_HELP_COL, "log [tag] [level]");
-            cliPrintf("%-*s toggle timestamps\n", CLI_HELP_COL, "log [no]timestamp");
+            cliPrintf("usage: log [<tag>] [<level>] | log [no]timestamp\n");
+            cliPrintf("  %-15s %s\n", "(none)",        "show global level (s.log.level, default info)");
+            cliPrintf("  %-15s %s\n", "<level>",       "set global level");
+            cliPrintf("  %-15s %s\n", "<tag>",         "show a tag's level");
+            cliPrintf("  %-15s %s\n", "<tag> <level>", "set a tag's level; '-' returns it to the default");
+            cliPrintf("  %-15s %s\n", "timestamp",     "timestamps on (notimestamp: off)");
+            cliPrintf("  levels: none error warn info debug verbose, or n e w i d v\n");
             return;
         }
         if (strcmp(a, "timestamp") == 0) { storageSet("s.log.timestamp", 1); return; }

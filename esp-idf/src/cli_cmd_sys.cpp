@@ -89,9 +89,15 @@ static void cmdRestore(const char* a) {
  * is explicit now (`flash`, `sd`, or `both`) instead of implied by which store
  * happens to be active. */
 static void cmdResetFactory(const char* a) {
+    if (strcmp(a, "help") == 0) return;   /* `reset` carries the family's line */
     if (cliWantsHelp(a)) {
-        cliPrintf("%-*s wipe user state and reboot; default target flash\n",
-                  CLI_HELP_COL, "reset factory [flash|sd|both]");
+        cliPrintf("usage: reset factory [flash|sd|both]\n");
+        cliPrintf("  reboot into safe mode, wipe, reboot again; the device comes back\n");
+        cliPrintf("  on its own access point\n");
+        cliPrintf("  %-6s %s\n", "flash", "overwrite the flash above the firmware with random");
+        cliPrintf("  %-6s %s\n", "",      "bytes, about a minute per 12 MB (default)");
+        cliPrintf("  %-6s %s\n", "sd",    "delete /sdcard/state (needs a mounted card)");
+        cliPrintf("  %-6s %s\n", "both",  "flash and sd");
         return;
     }
     while (*a == ' ') a++;
@@ -146,8 +152,22 @@ static bool runFmtWorker(TaskFunction_t fn, const char* name, int allocKb = 0) {
     return c.ok;
 }
 
+/* `format` has no root registration: `format flash` carries the family's
+ * line in the `help` listing, and both members answer -h with the full usage. */
+static void formatHelp(void) {
+    cliPrintf("usage: format flash | format sd [KB]\n");
+    cliPrintf("  %-9s %s\n", "flash",   "unmount, format, remount the flash state partition");
+    cliPrintf("  %-9s %s\n", "sd [KB]", "reformat the SD card (FAT), kept mounted at /sdcard;");
+    cliPrintf("  %-9s FAT cluster size in KB, 1-128 (default %d)\n", "",
+              CONFIG_SPANGAP_SDCARD_ALLOC_KB);
+}
+
 static void cmdFormatFlash(const char* a) {
-    if (cliWantsHelp(a)) { cliPrintf("%-*s unmount, format, remount the flash state partition\n", CLI_HELP_COL, "format flash"); return; }
+    if (strcmp(a, "help") == 0) {
+        cliPrintf("%-*s format flash state partition or SD card\n", CLI_HELP_COL, "format flash|sd [KB]");
+        return;
+    }
+    if (cliWantsHelp(a)) { formatHelp(); return; }
     cliPrintf("formatting flash state partition...\n");
     fflush(stdout);
     runFmtWorker(formatFlashWorker, "ffmt");
@@ -155,12 +175,8 @@ static void cmdFormatFlash(const char* a) {
 }
 
 static void cmdFormatSd(const char* a) {
-    if (cliWantsHelp(a)) {
-        cliPrintf("%-*s reformat the SD card (FAT), kept mounted at /sdcard;\n", CLI_HELP_COL, "format sd [KB]");
-        cliPrintf("%-*s optional FAT cluster size in KB (default %d, range 1-128)\n",
-                  CLI_HELP_COL, "", CONFIG_SPANGAP_SDCARD_ALLOC_KB);
-        return;
-    }
+    if (strcmp(a, "help") == 0) return;
+    if (cliWantsHelp(a)) { formatHelp(); return; }
     if (!sdAvailable()) { cliPrintf("format sd: no SD card mounted\n"); return; }
     int kb = CONFIG_SPANGAP_SDCARD_ALLOC_KB;
     if (a && *a) {

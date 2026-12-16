@@ -295,8 +295,11 @@ Missing file is silently fine. `run <file>` shares the same `cliRunFile`.
   `mount`; you cannot get a subcommand "for free" by registering only `mount`.
 - **The help convention is mandatory.** Bare `help` lists commands by calling
   every callback with `"help"`; a command that doesn't print a one-liner for
-  `args=="help"` is invisible in the listing. Follow the
-  `help`/`-h`/`--help`/`""` contract (`cliWantsHelp`).
+  `args=="help"` is invisible in the listing, and one that prints more than one
+  line clutters it. A multi-word family (`mount` + `mount sd`) is one line: the
+  root prints it and the sub-registrations print nothing for `"help"` while
+  still answering `-h`. Follow the `help`/`-h`/`--help`/`""` contract
+  (`cliWantsHelp`) as [cli.md](cli.md) states it.
 - **Register at init only.** The command vector is unlocked and reallocates on
   insert; registering off the main-task init chain races, and registering after
   boot can invalidate an index held mid-dispatch.

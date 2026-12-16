@@ -213,10 +213,13 @@ static auth_err_t authForceSetPassword(const char* realm, const char* newPw) {
 static void authCliCmd(const char* args) {
     if (strcmp(args, "help") == 0) { cliPrintf("%-*s auth status; realms; passwd\n", CLI_HELP_COL, "auth [...]"); return; }
     if (strcmp(args, "-h") == 0 || strcmp(args, "--help") == 0) {
-        cliPrintf("%-*s show enabled + realm state\n", CLI_HELP_COL, "auth");
-        cliPrintf("%-*s list realms with set/locked/unset state\n", CLI_HELP_COL, "auth realms");
-        cliPrintf("%-*s set (overwrite) a realm password\n", CLI_HELP_COL, "auth passwd <realm> <newpw>");
-        cliPrintf("%-*s onboarding output: <realm>=set|unset|locked\n", CLI_HELP_COL, "auth -O");
+        cliPrintf("usage: auth [realms | passwd <realm> <newpw> | -O]\n");
+        cliPrintf("  %-23s %s\n", "(none)",                "enabled, realm count, cookies in use");
+        cliPrintf("  %-23s %s\n", "realms",                "list realms with set/locked/unset state");
+        cliPrintf("  %-23s %s\n", "passwd <realm> <newpw>", "set (overwrite) a realm password; must");
+        cliPrintf("  %-23s %s\n", "",                      "differ from every other realm's");
+        cliPrintf("  %-23s %s\n", "-O",                    "onboarding output: <realm>=set|unset|locked");
+        cliPrintf("  %-23s %s\n", "",                      "(open on an auth-open build)");
         return;
     }
     /* Onboarding output — the machine-readable contract, one `<realm>=<state>`

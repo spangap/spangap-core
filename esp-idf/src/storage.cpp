@@ -3175,7 +3175,14 @@ static void setConfigVar(const char* key, const char* val) {
 }
 
 static void cmdSet(const char* a) {
-    if (cliWantsHelp(a)) { cliPrintf("%-*s set config variable (bare `set <key>` sets 1)\n", CLI_HELP_COL, "set <key>[=<value>]  (or: set <key> <value>)"); return; }
+    if (strcmp(a, "help") == 0) { cliPrintf("%-*s set config variable (bare `set <key>` sets 1)\n", CLI_HELP_COL, "set <key>[=<value>]"); return; }
+    if (cliWantsHelp(a)) {
+        cliPrintf("usage: set <key>[=<value>]  (or: set <key> <value>)\n");
+        cliPrintf("  the key ends at the first space or '='; the value is the rest of the\n");
+        cliPrintf("  line and may hold '=' or spaces (set k=v, set k = v, set k v)\n");
+        cliPrintf("  bare `set <key>` sets 1; fw.* is read-only\n");
+        return;
+    }
     while (*a == ' ') a++;
     /* The key runs up to the first separator — a space or an '='. The T-Deck
      * keyboard has no '=' key, so a space is an equally valid separator; either
@@ -3202,7 +3209,14 @@ static void cmdSet(const char* a) {
 }
 
 static void cmdReset(const char* a) {
-    if (cliWantsHelp(a)) { cliPrintf("%-*s set config variable to 0 (shorthand for set <key>=0)\n", CLI_HELP_COL, "reset <key>"); return; }
+    if (strcmp(a, "help") == 0) { cliPrintf("%-*s set config variable to 0; factory: wipe state\n", CLI_HELP_COL, "reset <key>|factory"); return; }
+    if (cliWantsHelp(a)) {
+        cliPrintf("usage: reset <key> | reset factory [flash|sd|both]\n");
+        cliPrintf("  %-23s %s\n", "<key>", "set config variable to 0 (set <key>=0)");
+        cliPrintf("  %-23s %s\n", "factory [flash|sd|both]", "wipe user state and reboot (default flash);");
+        cliPrintf("  %-23s %s\n", "", "`reset factory -h` for details");
+        return;
+    }
     while (*a == ' ') a++;
     const char* p = a;
     while (*p && *p != ' ' && *p != '=') p++;   /* key is a single token */
@@ -3220,7 +3234,13 @@ static void cmdUnset(const char* a) {
 }
 
 static void cmdShow(const char* a) {
-    if (cliWantsHelp(a)) { cliPrintf("%-*s show config variables\n", CLI_HELP_COL, "show [<prefix>]"); return; }
+    if (strcmp(a, "help") == 0) { cliPrintf("%-*s show config variables\n", CLI_HELP_COL, "show [<prefix>]"); return; }
+    if (cliWantsHelp(a)) {
+        cliPrintf("usage: show [<prefix>]\n");
+        cliPrintf("  bare `show` lists every variable; <prefix> is an exact key or subtree,\n");
+        cliPrintf("  else its last dotted segment matches as a prefix (show s.net.ho)\n");
+        return;
+    }
     auto write = [](const char* d, size_t l) { cliPrintf("%.*s", (int)l, d); };
 
     if (!*a) {

@@ -1210,7 +1210,19 @@ void pmRecordDeepSleep(int64_t durationUs) {
 /* ---- CLI commands: pm, top, usb ---- */
 
 static void cmdUsb(const char* a) {
-    if (cliWantsHelp(a)) { cliPrintf("%-*s USB status; up/down to reconnect/disconnect\n", CLI_HELP_COL, "usb [up|down]"); return; }
+    if (strcmp(a, "help") == 0) { cliPrintf("%-*s USB status; up/down; cdc/jtag console transport\n", CLI_HELP_COL, "usb [...]"); return; }
+    if (cliWantsHelp(a)) {
+        cliPrintf("usage: usb [up|down|cdc|jtag]\n");
+        cliPrintf("  %-6s %s\n", "(none)", "link state, console transport, per-CDC-port rx/tx and claims,");
+        cliPrintf("  %-6s %s\n", "",       "last failed console switch");
+        cliPrintf("  %-6s %s\n", "down",   "drop the USB link (host sees a disconnect) so light sleep");
+        cliPrintf("  %-6s %s\n", "",       "can run; a CDC console goes back to jtag first");
+        cliPrintf("  %-6s %s\n", "up",     "detach, re-arm and re-enumerate the USB-Serial-JTAG link");
+        cliPrintf("  %-6s %s\n", "cdc",    "move the console onto a multi-port TinyUSB CDC device");
+        cliPrintf("  %-6s %s\n", "jtag",   "move the console back onto the USB-Serial-JTAG controller");
+        cliPrintf("  CDC and JTAG are accepted in capitals too\n");
+        return;
+    }
     if (strcmp(a, "down") == 0) { cliUsbDown(); return; }
     if (strcmp(a, "up") == 0) { cliUsbUp(); return; }
     /* Bare `usb` reports status; up/down are silent. */
@@ -1253,18 +1265,25 @@ static void cmdUsb(const char* a) {
 }
 
 static void cmdPm(const char* args) {
+    if (strcmp(args, "help") == 0) {
+        cliPrintf("%-*s power status; -v lock stats; wifi; inhibit/allow\n",
+                  CLI_HELP_COL, "pm [...]");
+        return;
+    }
     if (cliWantsHelp(args)) {
-        cliPrintf("%-*s power management status (-v: lock stats); wifi none|min|max\n",
-                  CLI_HELP_COL, "pm [-v] [wifi ...]");
         /* The locks are the reason this command is reached for at all during a
          * bring-up — holding the CPU up, or sleep off, is how a fault that only
          * appears at 80 MHz or across a light sleep is pinned on the clock
-         * rather than on whatever was changed last. A help line that does not
+         * rather than on whatever was changed last. A help text that does not
          * mention them sends the next person the long way round. */
-        cliPrintf("%-*s hold a lock until released: deep/light sleep, or slow (CPU)\n",
-                  CLI_HELP_COL, "pm inhibit deep|light|slow");
-        cliPrintf("%-*s let it back off again\n",
-                  CLI_HELP_COL, "pm allow deep|light|slow");
+        cliPrintf("usage: pm [-v] | pm wifi [none|min|max] | pm inhibit|allow deep|light|slow\n");
+        cliPrintf("  %-24s %s\n", "(none)",        "CPU/APB clock; time per power mode since the last");
+        cliPrintf("  %-24s %s\n", "",              "`pm` and since boot (with PM profiling)");
+        cliPrintf("  %-24s %s\n", "-v",            "also dump PM locks, mode and sleep stats");
+        cliPrintf("  %-24s %s\n", "wifi [none|min|max]", "set WiFi modem power save; bare: show it");
+        cliPrintf("  %-24s %s\n", "inhibit deep|light|slow", "hold a lock until allowed: no deep sleep, no");
+        cliPrintf("  %-24s %s\n", "",              "light sleep, or CPU at max frequency");
+        cliPrintf("  %-24s %s\n", "allow deep|light|slow",   "release that lock again");
         return;
     }
     if (strstr(args, "allow") || strstr(args, "inhibit")) {
@@ -1489,7 +1508,20 @@ static void topBlocks(const char* name, bool hex)
 #endif
 
 static void cmdTop(const char* args) {
-    if (cliWantsHelp(args)) { cliPrintf("%-*s tasks, CPU%%, heap, uptime (-v: stack/byte/block detail + heap tables; human: readable sizes; -d/-p: sort by DRAM/PSRAM; -b <task> [hex]: that task's DRAM blocks by size, named where the kernel knows them)\n", CLI_HELP_COL, "top [-v] [human] [-d|-p] [-b <task> [hex]]"); return; }
+    if (strcmp(args, "help") == 0) { cliPrintf("%-*s tasks, CPU%%, RAM, uptime; -v detail; -b task heap blocks\n", CLI_HELP_COL, "top [...]"); return; }
+    if (cliWantsHelp(args)) {
+        cliPrintf("usage: top [-v] [human] [-d|-p] | top -b <task> [hex]\n");
+        cliPrintf("  %-16s %s\n", "(none)",  "tasks: core, priority, CPU% over a 1 s sample, DRAM%/PSRAM%");
+        cliPrintf("  %-16s %s\n", "",        "of chip total; per-core CPU; uptime");
+        cliPrintf("  %-16s %s\n", "-v",      "add stack, DRAM/PSRAM bytes + blocks, total RAM, heap table");
+        cliPrintf("  %-16s %s\n", "",        "(free, lowest, contiguous for DRAM/PSRAM/DMA)");
+        cliPrintf("  %-16s %s\n", "human",   "readable sizes (198kB) instead of raw bytes");
+        cliPrintf("  %-16s %s\n", "-d | -p", "sort by DRAM | PSRAM (default: by core, then CPU)");
+        cliPrintf("  %-16s %s\n", "-b <task> [hex]", "that task's internal DRAM heap blocks by size, TCB and");
+        cliPrintf("  %-16s %s\n", "",        "stack named; hex dumps 32 bytes per size class");
+        cliPrintf("  %-16s %s\n", "",        "(needs CONFIG_HEAP_TASK_TRACKING)");
+        return;
+    }
     /* -b <task> is its own report, not a modifier of the table below. */
     if (const char* b = args ? strstr(args, "-b") : nullptr) {
         const char* nm = b + 2;
