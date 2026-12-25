@@ -171,6 +171,15 @@ void spangapLogBuildIdentity(void);
  *  everything from this one answer instead of interrogating the device. */
 void spangapIdentityLine(char* buf, size_t n);
 
+/** Compose the image's release into buf (NUL-terminated):
+ *
+ *      stable 20260814130700
+ *
+ *  The catalogue it was published from and the stamp of that run, the version
+ *  a person reads off the device. Either word is dropped when its fact does
+ *  not exist, so an image from outside a catalogue run yields "". */
+void spangapReleaseLine(char* buf, size_t n);
+
 /** Block the calling task until the platform clock is known-valid — the storage
  *  key `sys.time.valid` flips to 1 when a time source syncs (SNTP in
  *  spangap-net, gps, rtc) — or until `timeout_s` elapses, whichever

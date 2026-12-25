@@ -151,6 +151,14 @@ extern "C" void spangapIdentityLine(char* buf, size_t n) {
         snprintf(buf + o, n - o, ", ap \"%s\", ip %s", ssid, ip);
 }
 
+/* The image's release, "<catalogue> <stamp>": what a screen shows as the
+ * version. Absent words drop, along with the space between them. */
+extern "C" void spangapReleaseLine(char* buf, size_t n) {
+    snprintf(buf, n, "%s%s%s", app_build_catalogue,
+             app_build_catalogue[0] && app_build_datetime[0] ? " " : "",
+             app_build_datetime);
+}
+
 /* Confirm the image is on the board it was built for, and halt if it is not.
  *
  * `app_build_hw` is the board straddle baked in at build time, as the
