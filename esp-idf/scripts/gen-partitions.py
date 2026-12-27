@@ -62,6 +62,9 @@ UPDATER_SIZE = 0x80000   # 512 KB
 # below the state floor, not the whole flash), so the first littlefs pack has
 # room while `app` still gets the majority; the post-build pass shrinks it.
 FIXED_PROVISIONAL_DIV = 5        # 1/5 = 20% of the firmware region
+# With the floor at 4 MB or less, 1/5 takes more from `app` than the data needs,
+# and an image that fits once shrink-wrapped would fail check_sizes before it.
+FIXED_PROVISIONAL_DIV_4MB = 8    # 1/8, about 500 KB
 
 
 def align_up(x: int, a: int) -> int:
@@ -104,7 +107,8 @@ def render(flash_mb: int, updater: bool,
     if provisional:
         # A slice of the firmware region for `fixed`; `app` gets the rest. Scales
         # with the floor so the first littlefs pack has room without starving app.
-        fixed_sz = align_up((floor - app_start) // FIXED_PROVISIONAL_DIV, DATA_ALIGN)
+        div = FIXED_PROVISIONAL_DIV_4MB if floor <= 4 * 1024 * 1024 else FIXED_PROVISIONAL_DIV
+        fixed_sz = align_up((floor - app_start) // div, DATA_ALIGN)
     else:
         fixed_sz = align_up(fixed_bytes, DATA_ALIGN)
 

@@ -109,7 +109,8 @@ configure. Rather than cache it, the build sizes `fixed` **generously** and
 shrink-wraps it afterward:
 
 1. **Configure** — `bootstrap.cmake` always generates a *provisional* `partitions.csv`:
-   `fixed` gets a generous slice of the firmware region, `app` the rest. The size is
+   `fixed` gets a generous slice of the firmware region (1/5; 1/8 when the floor is
+   4 MB or less, where `app` needs the space), `app` the rest. The size is
    only ever a safe upper bound, never exact — so it needs no prior-run input.
 2. **Build** — link `app.bin` and pack the spanfs image at the generous size. The
    pack can never `NOSPC` (it always has room), and `app`, the remainder, is still
