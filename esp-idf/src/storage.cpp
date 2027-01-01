@@ -3354,7 +3354,10 @@ void storageRegisterCmds() {
  * mirrored as nested objects (NOT dotted paths: announce keys are opaque
  * dest-hashes that may contain '.'). A {"__dump":"b"}/{"__dump":"e"} pair
  * brackets the stream so the browser can defer its post-dump pending-set
- * re-flush until full state has landed. */
+ * re-flush until full state has landed. Every piece the build or the sender
+ * fails to deliver is counted (dcDumpLost), and the end marker carries a
+ * non-zero count as {"__dump":"e","lost":N} so the browser can say the page is
+ * incomplete. */
 
 /* A conservative body budget for one streamed chunk. The server→client window
  * is far larger (fromCap/maxMsg at itsServerPortOpen below), and a single leaf
@@ -3380,6 +3383,9 @@ static constexpr int    DC_DUMP_DEPTH = 32;     /* cfgRoot nests ~9 deep */
 static std::vector<std::string> dcDumpQueue;        /* pending dump chunks, in order */
 static size_t                   dcDumpPos     = 0;  /* next queue index to send */
 static bool                     dcDumpPending = false;  /* build queued on next pump */
+static uint32_t                 dcDumpLost    = 0;
+static constexpr const char*    DC_DUMP_BEGIN = "{\"__dump\":\"b\"}";
+static constexpr const char*    DC_DUMP_END   = "{\"__dump\":\"e\"}";
 
 /* Printed length of a node's value (0 on alloc failure). */
 static size_t dcNodePrintLen(cJSON* node) {
@@ -3394,24 +3400,27 @@ static cJSON* dcGetOrCreateObject(cJSON* parent, const char* name) {
     cJSON* o = cJSON_GetObjectItem(parent, name);
     if (o && cJSON_IsObject(o)) return o;
     o = cJSON_CreateObject();
-    cJSON_AddItemToObject(parent, name, o);
+    if (!o) return nullptr;
+    if (!cJSON_AddItemToObject(parent, name, o)) { cJSON_Delete(o); return nullptr; }
     return o;
 }
 
-/* Serialize the accumulated batch as one chunk, append it to dcDumpQueue, and
+/* Where a running dump build emits its chunks: the off-actor builder's staging
+ * vector. Only one dump build ever runs at a time (s_dumpBuilding guards). */
+static std::vector<std::string>* s_dumpOut = nullptr;
+static uint32_t                  s_dumpLost = 0;
+
+/* Serialize the accumulated batch as one chunk, append it to *s_dumpOut, and
  * reset *batch to empty. No network I/O — dcPumpDump streams the queue out from
  * the task loop. */
-/* Where a running dump build emits its chunks. Points at dcDumpQueue for the
- * legacy inline path; the off-actor builder points it at its staging vector.
- * Only one dump build ever runs at a time (s_dumpBuilding guards). */
-static std::vector<std::string>* s_dumpOut = nullptr;
-
 static void dcDumpEmit(cJSON** batch, size_t* batchLen) {
     if (*batch && (*batch)->child) {
         char* text = cJSON_PrintUnformatted(*batch);
         if (text) {
             s_dumpOut->emplace_back(text);
             cJSON_free(text);
+        } else {
+            s_dumpLost++;
         }
         cJSON_Delete(*batch);
         *batch = cJSON_CreateObject();
@@ -3421,11 +3430,18 @@ static void dcDumpEmit(cJSON** batch, size_t* batchLen) {
 
 /* Place a copy of `node` into `batch` at stack[0..depth) + name, creating the
  * mirror objects along the way. */
-static void dcBatchAdd(cJSON* batch, const char* const* stack, int depth,
+static bool dcBatchAdd(cJSON* batch, const char* const* stack, int depth,
                        const char* name, cJSON* node) {
+    if (!batch) return false;
     cJSON* cur = batch;
-    for (int i = 0; i < depth; i++) cur = dcGetOrCreateObject(cur, stack[i]);
-    cJSON_AddItemToObject(cur, name, cJSON_Duplicate(node, true));
+    for (int i = 0; i < depth; i++) {
+        cur = dcGetOrCreateObject(cur, stack[i]);
+        if (!cur) return false;
+    }
+    cJSON* dup = cJSON_Duplicate(node, true);
+    if (!dup) return false;
+    if (!cJSON_AddItemToObject(cur, name, dup)) { cJSON_Delete(dup); return false; }
+    return true;
 }
 
 /* Greedily pack subtrees into <=DC_DUMP_MAX chunks, recursing into objects too
@@ -3447,7 +3463,8 @@ static void dcStreamNode(cJSON** batch, size_t* batchLen,
     if (*batchLen && *batchLen + est > DC_DUMP_MAX)
         dcDumpEmit(batch, batchLen);
 
-    dcBatchAdd(*batch, stack, depth, name, node);
+    if (!*batch) *batch = cJSON_CreateObject();
+    if (!dcBatchAdd(*batch, stack, depth, name, node)) { s_dumpLost++; return; }
     *batchLen += est;
 
     /* A single unit at/over budget can't share a chunk — emit it now so the
@@ -3459,16 +3476,27 @@ static void dcStreamNode(cJSON** batch, size_t* batchLen,
 
 /* Build the full dump into dcDumpQueue: a {"__dump":"b"} sentinel, the config
  * tree packed into <=DC_DUMP_MAX chunks, then {"__dump":"e"}. Pure RAM/CPU (no
- * network I/O); dcPumpDump streams the queue out paced to buffer space. */
+ * network I/O); dcPumpDump streams the queue out paced to buffer space. What
+ * could not be copied or printed is counted in s_dumpLost; a failed clone of
+ * the tree yields the end marker alone, every top-level subtree counted lost. */
 static void dcBuildDumpInto(std::vector<std::string>& out) {
     int64_t t0 = esp_timer_get_time();
+    s_dumpOut = &out;
+    s_dumpLost = 0;
     CFG_LOCK();
     cJSON* clone = cJSON_Duplicate(cfgRoot, true);
+    uint32_t roots = clone ? 0 : (uint32_t)cJSON_GetArraySize(cfgRoot);
     CFG_UNLOCK();
     int64_t held = esp_timer_get_time() - t0;
     if (held > CFG_HOLD_WARN_US)
         warn("CFG_LOCK hold %lldms: dup full dump\n", held / 1000);
-    if (!clone) return;
+    if (!clone) {
+        warn("storage: no memory to clone the tree for a dump\n");
+        s_dumpLost = roots ? roots : 1;
+        out.emplace_back(DC_DUMP_END);
+        s_dumpOut = nullptr;
+        return;
+    }
 
     /* Remove secrets from the dump */
     cJSON* secrets = cJSON_DetachItemFromObject(clone, "secrets");
@@ -3484,11 +3512,12 @@ static void dcBuildDumpInto(std::vector<std::string>& out) {
         cJSON_AddStringToObject(fw, "name",   CONFIG_SPANGAP_FW_NAME);
         cJSON_AddStringToObject(fw, "banner", CONFIG_SPANGAP_FW_BANNER);
         cJSON_AddItemToObject(clone, "fw", fw);
+    } else {
+        s_dumpLost++;
     }
 
     /* Bracket the stream so the browser knows when the snapshot is complete. */
-    s_dumpOut = &out;
-    out.emplace_back("{\"__dump\":\"b\"}");
+    out.emplace_back(DC_DUMP_BEGIN);
 
     cJSON* batch = cJSON_CreateObject();
     size_t batchLen = 0;
@@ -3499,7 +3528,7 @@ static void dcBuildDumpInto(std::vector<std::string>& out) {
     cJSON_Delete(batch);
     cJSON_Delete(clone);
 
-    out.emplace_back("{\"__dump\":\"e\"}");
+    out.emplace_back(DC_DUMP_END);
     s_dumpOut = nullptr;
 }
 
@@ -3523,7 +3552,7 @@ static void dumpBuilderFn(void*) {
     dcBuildDumpInto(s_dumpStaging);
     s_dumpDone.store(true, std::memory_order_release);
     xTaskNotifyGive(storageHandle);              /* wake the actor's itsPoll */
-    vTaskDelete(nullptr);
+    killSelf();
 }
 
 /* ---- browser mirror ----
@@ -3899,13 +3928,20 @@ static void dcPumpDump() {
         /* Kick the off-actor build. Core 0 (it has headroom; core 1 carries the
          * UI + actors); the stack is sized for cJSON_Duplicate's recursion. */
         s_dumpStaging.clear();
+        dcDumpLost = 0;
         s_dumpDone.store(false, std::memory_order_relaxed);
         s_dumpBuildGen = s_dumpGen.load(std::memory_order_relaxed);
         s_dumpBuilding.store(true, std::memory_order_release);
         if (!spawnTask(dumpBuilderFn, "storage_dump", CONFIG_SPANGAP_STACK_STORAGE_DUMP,
                        nullptr, 1, 0, STACK_PSRAM)) {
             s_dumpBuilding.store(false, std::memory_order_release);
-            warn("dump builder spawn failed — retrying next pass\n");
+            warn("storage: no memory to start the dump builder\n");
+            CFG_LOCK();
+            uint32_t roots = (uint32_t)cJSON_GetArraySize(cfgRoot);
+            CFG_UNLOCK();
+            dcDumpLost += roots ? roots : 1;
+            dcDumpQueue.emplace_back(DC_DUMP_END);
+            dcDumpPending = false;
         }
     }
     if (s_dumpBuilding.load(std::memory_order_acquire) &&
@@ -3924,6 +3960,7 @@ static void dcPumpDump() {
                                    std::make_move_iterator(s_dumpStaging.begin()),
                                    std::make_move_iterator(s_dumpStaging.end()));
             }
+            dcDumpLost += s_dumpLost;
             dcDumpPending = false;
         }                                             /* else: stale build — discard */
         s_dumpStaging.clear();
@@ -3941,18 +3978,28 @@ static void dcPumpDump() {
 
     size_t cap = itsSendBufSize(dcHandle);
     while (dcDumpPos < dcDumpQueue.size()) {
-        const std::string& chunk = dcDumpQueue[dcDumpPos];
+        const std::string& queued = dcDumpQueue[dcDumpPos];
+        bool end = (queued == DC_DUMP_END);
+        std::string lostEnd;
+        if (end && dcDumpLost)
+            lostEnd = "{\"__dump\":\"e\",\"lost\":" + std::to_string(dcDumpLost) + "}";
+        const std::string& chunk = lostEnd.empty() ? queued : lostEnd;
         if (cap && chunk.size() + 4 > cap) {
             /* Larger than the whole DC buffer — can never be enqueued (a single
                leaf value > ~16 KB). Skip it rather than wedge the stream
                forever; the subtree it carried is lost for this client. */
             warn("storage: dump chunk %u exceeds DC buffer %u, skipping\n",
                  (unsigned)chunk.size(), (unsigned)cap);
+            dcDumpLost++;
             dcDumpPos++;
             continue;
         }
         if (itsSpacesAvailable(dcHandle) < chunk.size()) break;   /* drain & retry next pass */
         if (itsSend(dcHandle, chunk.data(), chunk.size(), 0) != chunk.size()) break;
+        if (end && dcDumpLost) {
+            warn("storage: dump to the browser is missing %u pieces\n", (unsigned)dcDumpLost);
+            dcDumpLost = 0;
+        }
         dcDumpPos++;
     }
 
@@ -4060,6 +4107,7 @@ static void storageItsDisconnect(int ref) {
     dcDumpQueue.clear();
     dcDumpQueue.shrink_to_fit();
     dcDumpPos = 0;
+    dcDumpLost = 0;
     dcReloads.clear();
     dcDirtyKeys.clear();
     dcDirtyKeys.rehash(0);   /* return the backlog's RAM, not just its contents */

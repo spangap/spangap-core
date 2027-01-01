@@ -309,6 +309,19 @@ config SPANGAP_MEM_LEAN
         allocation then comes out of internal SRAM, so the size defaults
         below drop to what one browser session needs.
 
+config SPANGAP_MEM_PSRAM_2MB
+    bool "Board carries only 2 MB of PSRAM"
+    depends on SPIRAM
+    default n
+    help
+        Set by a board straddle whose module has 2 MB of PSRAM (the S3R2
+        and S3FH4R2 parts). The PSRAM defaults assume 8 MB: with them one
+        browser session on a 2 MB board can take free PSRAM from some
+        600 KB to nothing, and the state dump to the browser then fails.
+        With this set the browser-link buffers drop to 64 KB messages, and
+        services that keep growing lists in PSRAM seed smaller caps on a
+        fresh device.
+
 config SPANGAP_STORAGE_GZIP
     bool "Gzip storage files and state backups"
     default n if SPANGAP_MEM_LEAN
@@ -589,6 +602,7 @@ config SPANGAP_STORAGE_DC_MSG_MAX
     int "Storage DataChannel message size guard (bytes)"
     range 16384 262144
     default 16384 if SPANGAP_MEM_LEAN
+    default 65536 if SPANGAP_MEM_PSRAM_2MB
     default 262144
     help
         Largest single message on the storage task's browser link, either
@@ -606,6 +620,7 @@ config SPANGAP_STORAGE_DC_FROM_WINDOW
     int "Storage DataChannel device-to-browser window (bytes)"
     range 16384 1048576
     default 16384 if SPANGAP_MEM_LEAN
+    default 32768 if SPANGAP_MEM_PSRAM_2MB
     default 262144
 
 config SPANGAP_HEAP_INTEGRITY_POLL

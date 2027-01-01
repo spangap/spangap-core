@@ -450,7 +450,14 @@ deadlocks the ack (client gives up after 3 s) and freezes the inbox drain.
 - **Dump**: built **off-actor** by a one-shot `storage_dump` worker (core 0,
   spawned by `dcPumpDump` when `dcDumpPending`): `dcBuildDumpInto` pre-serializes
   the (secrets-stripped, `fw.*`-injected) tree into `≤ DC_DUMP_MAX` nested-JSON
-  chunks bracketed by `{"__dump":"b"}` / `{"__dump":"e"}`; the actor adopts the
+  chunks bracketed by `{"__dump":"b"}` / `{"__dump":"e"}`. Nothing that goes
+  missing is dropped silently: a chunk that fails to print, a subtree whose copy
+  fails and a chunk too big for the channel buffer are each counted, and the
+  end marker carries the count as `{"__dump":"e","lost":N}`, which the browser
+  shows as a "ran short of memory" banner. A clone of the whole tree that fails,
+  or a builder task that cannot be started, sends the end marker alone (no
+  begin marker, so the browser keeps what it had) with `lost` set to the number
+  of top-level subtrees; the spawn is not retried until the next connect. The actor adopts the
   finished queue on its next pass (a generation counter, bumped on connect and
   disconnect, discards a build whose session died mid-build). Off-actor because
   the build — `cJSON_Duplicate` + serialize over a tree bloated by saved

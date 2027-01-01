@@ -888,7 +888,7 @@ static void statsTaskFn(void*) {
   statsFreeState();
   s_statsTask = nullptr;
   s_statsRunning = false;      /* published last: pmStatsPoll may now respawn us */
-  vTaskDelete(nullptr);
+  killSelf();
 }
 
 /* Allocate a fresh zeroed ring and spawn the sampler. Runs on the log task
